@@ -1,0 +1,112 @@
+{
+  "entities": {
+    "Student": {
+      "title": "Student",
+      "description": "Santri data record of SMA IT AL ITTIHAD",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "nis": { "type": "string", "maxLength": 30 },
+        "nisn": { "type": "string", "maxLength": 30 },
+        "name": { "type": "string", "maxLength": 150 },
+        "gender": { "type": "string", "enum": ["L", "P"] },
+        "classId": { "type": "string", "maxLength": 50 },
+        "parentName": { "type": "string", "maxLength": 150 },
+        "parentPhone": { "type": "string", "maxLength": 30 },
+        "address": { "type": "string", "maxLength": 300 },
+        "photoUrl": { "type": "string" },
+        "qrCodeData": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["aktif", "nonaktif", "mutasi", "lulus"] },
+        "graduationYear": { "type": "string", "maxLength": 30 },
+        "graduationNote": { "type": "string", "maxLength": 200 },
+        "createdDate": { "type": "string", "maxLength": 30 },
+        "uploadBatchId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "nis", "name", "classId", "status"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily real-time attendance record per student per session",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentNis": { "type": "string", "maxLength": 30 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "classId": { "type": "string", "maxLength": 50 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 150 },
+        "meetingId": { "type": "string", "maxLength": 128 },
+        "meetingTitle": { "type": "string", "maxLength": 150 },
+        "date": { "type": "string", "maxLength": 30 },
+        "time": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["hadir", "terlambat", "izin", "sakit", "alpa"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "method": { "type": "string", "enum": ["qr_scan", "manual", "rfid", "api_sync"] },
+        "verifiedBy": { "type": "string", "maxLength": 100 },
+        "notifiedParent": { "type": "boolean" },
+        "parentNotifiedAt": { "type": "string", "maxLength": 50 },
+        "uploadBatchId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "studentId", "date", "status", "categoryId"]
+    },
+    "AttendanceCategory": {
+      "title": "AttendanceCategory",
+      "description": "Daily schedule category like Sholat Dzuhur, Sholat Ashar, Presensi Pagi",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "code": { "type": "string", "maxLength": 30 },
+        "startTime": { "type": "string", "maxLength": 20 },
+        "endTime": { "type": "string", "maxLength": 20 },
+        "lateToleranceMinutes": { "type": "number" },
+        "activeDays": { "type": "array" },
+        "isRequired": { "type": "boolean" },
+        "type": { "type": "string", "enum": ["akademik", "ibadah", "ekstrakurikuler"] },
+        "description": { "type": "string", "maxLength": 300 },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "name", "code", "startTime", "endTime"]
+    },
+    "LetterheadConfig": {
+      "title": "LetterheadConfig",
+      "description": "Kop surat, school identity, admin user entries (usr-*), upload batches (upl-*), and system init doc",
+      "type": "object",
+      "properties": {
+        "yayasanName": { "type": "string" },
+        "schoolName": { "type": "string" },
+        "motto": { "type": "string" },
+        "npsn": { "type": "string" },
+        "nss": { "type": "string" },
+        "accreditation": { "type": "string" },
+        "address": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "website": { "type": "string" },
+        "headmasterName": { "type": "string" },
+        "headmasterNip": { "type": "string" },
+        "counselorName": { "type": "string" },
+        "counselorNiy": { "type": "string" }
+      }
+    }
+  },
+  "firestore": {
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Master santri collection for SMA IT AL ITTIHAD"
+    },
+    "/attendance/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Real-time presence and prayer records"
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/AttendanceCategory" },
+      "description": "Configurable attendance sessions and prayer schedules"
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/LetterheadConfig" },
+      "description": "Kop surat, system init, synced admin accounts (usr-*), master teachers (tch-*), teacher portal accounts (tchacc-*), teacher_portal_config, menu_order_config, gsheets_config, classes & walas (cls-*), shared upload batches (upl-*), organizations & meetings (org-*), shared announcements/notes (ann-*), admin session alerts (alt-*), student portal accounts (stuacc-*), student personal announcements (stuann-*), device registration quota (devreg-*), exam subjects (sub-*), exam questions (exq-*), exams (exm-*), exam attempts (exa-*), semester rankings (rnk-*), remedial records (rem-*), remedial_config, and student_portal_config"
+    }
+  }
+}

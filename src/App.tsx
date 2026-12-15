@@ -1,0 +1,4321 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import {
+  Student,
+  AttendanceRecord,
+  AttendanceCategory,
+  User,
+  NotificationLog,
+  AttendanceStatus,
+  LetterheadConfig,
+  SharedUploadBatch,
+  StudentOrganization,
+  SharedAnnouncement,
+  AdminAlertType,
+  AdminPresenceAlert,
+  UserSessionInfo,
+  StudentEditableField,
+  StudentAccountRecord,
+  StudentPortalConfig,
+  StudentPersonalAnnouncement,
+  SchoolClass,
+  ExamQuestion,
+  ExamConfig,
+  ExamAttempt,
+  ExamSubject,
+  SemesterRankRecord,
+  Teacher,
+  TeacherEditableField,
+  TeacherAccountRecord,
+  TeacherPortalConfig,
+  MenuOrderConfig,
+  RemedialRecord,
+  RemedialConfig,
+} from './types';
+import { StorageService } from './services/storage';
+import {
+  DatabaseBackupPayload,
+  GoogleSheetsSyncConfig,
+  loadGoogleSheetsConfig,
+  saveGoogleSheetsConfig,
+} from './services/googleSheetsService';
+import {
+  computeSheetsTabSignatures,
+  type DbSheetTabKey,
+} from './services/googleSheetsDatabase';
+import {
+  inspectViaAppsScript,
+  isValidAppsScriptUrl,
+  pullTablesViaAppsScript,
+  pushTablesViaAppsScript,
+} from './services/sheetsBridgeService';
+import { sanitizeDocId } from './services/crypto';
+import { getLocalDateStr } from './utils/dateUtils';
+import {
+  getUserAllowedMenus,
+  DEFAULT_WALAS_MENUS,
+  DEFAULT_SIDEBAR_MENU_ORDER,
+  mergeWithDefaultMenuOrder,
+} from './utils/permissions';
+import {
+  isSubjectAttendanceCategoryId,
+  buildSubjectAttendanceCategories,
+  resolveTeacherAssignedSubjects,
+} from './utils/subjectAttendance';
+import {
+  getUserPresenceSummary,
+  detectSplitScreen,
+  getDeviceLabel,
+  getTabDisplayLabel,
+} from './utils/presence';
+import { doesQuestionMatchExamTarget } from './components/Exam/examUtils';
+import {
+  ShieldAlert,
+  MonitorSmartphone,
+  SplitSquareHorizontal,
+  LogOut as LogOutIcon,
+  ArrowLeftRight,
+  PlusSquare,
+  AlertOctagon,
+  X,
+} from 'lucide-react';
+
+import { Navbar } from './components/Navbar';
+import { Sidebar } from './components/Sidebar';
+import { DashboardView } from './components/Dashboard/DashboardView';
+import { QrScannerView } from './components/Scanner/QrScannerView';
+import { AttendanceTable } from './components/Attendance/AttendanceTable';
+import { ManualAttendanceModal } from './components/Attendance/ManualAttendanceModal';
+import { MonthlyRecapMatrix } from './components/Recap/MonthlyRecapMatrix';
+import { StudentList } from './components/Students/StudentList';
+import { CategoryManager } from './components/Categories/CategoryManager';
+import { ParentNotificationCenter } from './components/Notifications/ParentNotificationCenter';
+import { UserManagement } from './components/Auth/UserManagement';
+import { LoginModal } from './components/Auth/LoginModal';
+import { DatabaseManagerView } from './components/Database/DatabaseManagerView';
+import { AbsentInputView } from './components/Attendance/AbsentInputView';
+import { OrganizationAttendanceView } from './components/Organization/OrganizationAttendanceView';
+import { WalasView } from './components/Walas/WalasView';
+import { AnnouncementsView } from './components/Announcements/AnnouncementsView';
+import { StudentDashboardView } from './components/StudentPortal/StudentDashboardView';
+import { StudentAccountManagerView } from './components/StudentPortal/StudentAccountManagerView';
+import { StudentAnnouncementManagerView } from './components/StudentPortal/StudentAnnouncementManagerView';
+import { ClassManagerView } from './components/Classes/ClassManagerView';
+import { ExamPortalView } from './components/Exam/ExamPortalView';
+import { RemedialExamView } from './components/Exam/RemedialExamView';
+import { StudentExamRunner } from './components/Exam/StudentExamRunner';
+import { SemesterRankingView } from './components/Ranking/SemesterRankingView';
+import { TeacherManagerView } from './components/Teachers/TeacherManagerView';
+import { TeacherDashboardView } from './components/Teachers/TeacherDashboardView';
+import { TeacherSubjectAttendanceView } from './components/Teachers/TeacherSubjectAttendanceView';
+import { StudentSubjectRecapView } from './components/StudentPortal/StudentSubjectRecapView';
+import { StudentProfileView } from './components/StudentPortal/StudentProfileView';
+import { RemedialView } from './components/Remedial/RemedialView';
+import { StudentRemedialView } from './components/StudentPortal/StudentRemedialView';
+import { SubjectManagerView } from './components/Subjects/SubjectManagerView';
+
+export default function App() {
+  // Mandatory Admin-Only Session State (held in memory only; requires login on entry)
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [users, setUsers] = useState<User[]>(() => StorageService.getUsers());
+  const [students, setStudents] = useState<Student[]>(() => StorageService.getStudents());
+  const [schoolClasses, setSchoolClasses] = useState<SchoolClass[]>(() => StorageService.getSchoolClasses());
+  const [categories, setCategories] = useState<AttendanceCategory[]>(() => StorageService.getCategories());
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() => StorageService.getAttendance());
+  const [uploads, setUploads] = useState<SharedUploadBatch[]>(() => StorageService.getUploads());
+  const [announcements, setAnnouncements] = useState<SharedAnnouncement[]>(() => StorageService.getAnnouncements());
+  const [organizations, setOrganizations] = useState<StudentOrganization[]>(() => StorageService.getOrganizations());
+  const [notifications, setNotifications] = useState<NotificationLog[]>(() => StorageService.getNotifications());
+  const [letterhead, setLetterhead] = useState<LetterheadConfig>(() => StorageService.getLetterhead());
+  const [studentAccounts, setStudentAccounts] = useState<Record<string, StudentAccountRecord>>(() => StorageService.getStudentAccounts());
+  const [studentPortalConfig, setStudentPortalConfig] = useState<StudentPortalConfig>(() => StorageService.getStudentPortalConfig());
+  const [studentPersonalAnnouncements, setStudentPersonalAnnouncements] = useState<
+    Record<string, StudentPersonalAnnouncement>
+  >(() => StorageService.getStudentPersonalAnnouncements());
+  const [examSubjects, setExamSubjects] = useState<ExamSubject[]>(() => StorageService.getExamSubjects());
+  const [examQuestions, setExamQuestions] = useState<ExamQuestion[]>(() => StorageService.getExamQuestions());
+  const [exams, setExams] = useState<ExamConfig[]>(() => StorageService.getExams());
+  const [examAttempts, setExamAttempts] = useState<ExamAttempt[]>(() => StorageService.getExamAttempts());
+  const [semesterRanks, setSemesterRanks] = useState<SemesterRankRecord[]>(() => StorageService.getSemesterRanks());
+  const [teachers, setTeachers] = useState<Teacher[]>(() => StorageService.getTeachers());
+  const [teacherAccounts, setTeacherAccounts] = useState<Record<string, TeacherAccountRecord>>(() => StorageService.getTeacherAccounts());
+  const [teacherPortalConfig, setTeacherPortalConfig] = useState<TeacherPortalConfig>(() => StorageService.getTeacherPortalConfig());
+  const [menuOrderConfig, setMenuOrderConfig] = useState<MenuOrderConfig>(() => {
+    try {
+      const saved = window.localStorage?.getItem('alittihad_menu_order_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<MenuOrderConfig>;
+        if (Array.isArray(parsed.menuOrder) && parsed.menuOrder.length > 0) {
+          return { menuOrder: mergeWithDefaultMenuOrder(parsed.menuOrder) };
+        }
+      }
+    } catch {
+      // ignore localStorage read error
+    }
+    return { menuOrder: DEFAULT_SIDEBAR_MENU_ORDER };
+  });
+  const [remedialRecords, setRemedialRecords] = useState<RemedialRecord[]>(() => StorageService.getRemedialRecords());
+  const [remedialConfig, setRemedialConfig] = useState<RemedialConfig>(() => StorageService.getRemedialConfig());
+
+  // Sync & UI States
+  const [isDbSyncing, setIsDbSyncing] = useState<boolean>(false);
+  const [isSheetsSyncing, setIsSheetsSyncing] = useState<boolean>(false);
+  const [lastSheetsSyncError, setLastSheetsSyncError] = useState<string | null>(null);
+  const [currentTab, setCurrentTab] = useState<string>('dashboard');
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
+  const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState<boolean>(true);
+  const [isManualModalOpen, setIsManualModalOpen] = useState<boolean>(false);
+  const [selectedClassFilter, setSelectedClassFilter] = useState<string>('all');
+  const [absentClassFilter, setAbsentClassFilter] = useState<string>('all');
+  const [presenceAlerts, setPresenceAlerts] = useState<AdminPresenceAlert[]>(() => StorageService.getPresenceAlerts());
+  const [dismissedAlertIds, setDismissedAlertIds] = useState<Set<string>>(() => new Set());
+  const [proctorSoundEnabled, setProctorSoundEnabled] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage
+        ? window.localStorage.getItem('alittihad_proctor_sound') !== 'false'
+        : true;
+    } catch {
+      return true;
+    }
+  });
+  const [gsheetsConfig, setGsheetsConfig] = useState<GoogleSheetsSyncConfig>(() =>
+    loadGoogleSheetsConfig()
+  );
+
+  const todayStr = getLocalDateStr();
+  const adminNotificationsEnabled = studentPortalConfig.adminNotificationsEnabled !== false;
+  const activityRecordingEnabled = studentPortalConfig.activityRecordingEnabled !== false;
+  const studentMonitoringEnabled = studentPortalConfig.studentMonitoringEnabled !== false;
+
+  const sessionIdRef = useRef(`sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  const deviceLabelRef = useRef(getDeviceLabel());
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const usersRef = useRef<User[]>(users);
+  usersRef.current = users;
+  const studentsRef = useRef<Student[]>(students);
+  studentsRef.current = students;
+  const teachersRef = useRef<Teacher[]>(teachers);
+  teachersRef.current = teachers;
+  const studentAccountsRef = useRef<Record<string, StudentAccountRecord>>(studentAccounts);
+  studentAccountsRef.current = studentAccounts;
+  const studentPortalConfigRef = useRef<StudentPortalConfig>(studentPortalConfig);
+  studentPortalConfigRef.current = studentPortalConfig;
+  const teacherAccountsRef = useRef<Record<string, TeacherAccountRecord>>(teacherAccounts);
+  teacherAccountsRef.current = teacherAccounts;
+  const isPrintingRef = useRef<boolean>(false);
+  const proctorSoundRef = useRef<boolean>(proctorSoundEnabled);
+  proctorSoundRef.current = proctorSoundEnabled;
+  const activityRecordingEnabledRef = useRef<boolean>(activityRecordingEnabled);
+  activityRecordingEnabledRef.current = activityRecordingEnabled;
+  const studentMonitoringEnabledRef = useRef<boolean>(studentMonitoringEnabled);
+  studentMonitoringEnabledRef.current = studentMonitoringEnabled;
+  const studentPageDetailRef = useRef<string>('');
+  const lastStudentDetailSyncAtRef = useRef<number>(0);
+  const lastChimedAlertIdRef = useRef<string>('');
+
+  const lastVisibilityActiveRef = useRef<boolean>(true);
+  const lastSplitRef = useRef<boolean>(false);
+  const lastMultiLoginRef = useRef<boolean>(false);
+  const lastAlertSentAtRef = useRef<Record<string, number>>({});
+  const effectiveTabRef = useRef<string>('dashboard');
+  const lastRecordedTabRef = useRef<string>('');
+
+  const emitPresenceAlert = useCallback(
+    (
+      targetUser: User,
+      type: AdminAlertType,
+      message: string,
+      extra?: {
+        screenInfo?: string;
+        activeSessionCount?: number;
+        fromTab?: string;
+        toTab?: string;
+        force?: boolean;
+        keepalive?: boolean;
+      }
+    ) => {
+      if (!activityRecordingEnabledRef.current) return;
+      if (targetUser.role === 'super_admin' || targetUser.role === 'siswa') return;
+      const now = Date.now();
+      const dedupeKey = `${targetUser.id}:${type}`;
+      const lastSent = lastAlertSentAtRef.current[dedupeKey] || 0;
+      const cooldownMs =
+        type === 'pindah_tab' || type === 'buat_tab_baru' || type === 'keluar_aplikasi'
+          ? 800
+          : type === 'keluar_browser' || type === 'kembali_aktif'
+          ? 1200
+          : 10000;
+      if (!extra?.force && now - lastSent < cooldownMs) return;
+      lastAlertSentAtRef.current[dedupeKey] = now;
+
+      const alertObj: AdminPresenceAlert = {
+        id: `alt-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        userId: targetUser.id,
+        username: targetUser.username,
+        userName: targetUser.name,
+        userRole: targetUser.role,
+        assignedClassId: targetUser.assignedClassId,
+        type,
+        message,
+        deviceLabel: deviceLabelRef.current,
+        screenInfo: extra?.screenInfo,
+        fromTab: extra?.fromTab,
+        toTab: extra?.toTab,
+        activeSessionCount: extra?.activeSessionCount,
+        sessionId: sessionIdRef.current,
+        createdAt: new Date(now).toISOString(),
+        isRead: false,
+      };
+
+      setPresenceAlerts((prev) => [alertObj, ...prev].slice(0, 80));
+    },
+    []
+  );
+
+  // Real-time online presence, browser visibility/exit, and split-screen monitoring
+  useEffect(() => {
+    const activeUserId = currentUser?.id;
+    if (!activeUserId) {
+      lastVisibilityActiveRef.current = true;
+      lastSplitRef.current = false;
+      lastMultiLoginRef.current = false;
+      lastRecordedTabRef.current = '';
+      return;
+    }
+
+    const syncMySession = (
+      isActiveNow: boolean,
+      overrideSplit?: boolean,
+      useKeepalive: boolean = false
+    ) => {
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      const nowIso = new Date().toISOString();
+      const splitCheck =
+        overrideSplit !== undefined
+          ? { isSplit: overrideSplit, screenInfo: detectSplitScreen().screenInfo }
+          : detectSplitScreen();
+      const activeTabId = effectiveTabRef.current || 'dashboard';
+      const activeTabLabel = getTabDisplayLabel(activeTabId);
+      const activePageDetail =
+        userObj.role === 'siswa'
+          ? studentMonitoringEnabledRef.current
+            ? studentPageDetailRef.current || activeTabLabel
+            : undefined
+          : undefined;
+
+      const sessionObj: UserSessionInfo = {
+        sessionId: sessionIdRef.current,
+        deviceLabel: deviceLabelRef.current,
+        isActive: isActiveNow,
+        isSplitScreen: isActiveNow ? splitCheck.isSplit : false,
+        currentTab:
+          userObj.role === 'siswa' && !studentMonitoringEnabledRef.current
+            ? undefined
+            : activeTabId,
+        currentTabLabel:
+          userObj.role === 'siswa' && !studentMonitoringEnabledRef.current
+            ? undefined
+            : activeTabLabel,
+        currentPageDetail: activePageDetail,
+        lastSeenAt: nowIso,
+        screenInfo: splitCheck.screenInfo,
+      };
+
+      if (userObj.role === 'siswa' && userObj.studentId) {
+        const studentId = userObj.studentId;
+        const existingAcc = studentAccountsRef.current[studentId];
+        const nextStuSessions: Record<string, UserSessionInfo> = {
+          ...(existingAcc?.activeSessions || {}),
+          [sessionIdRef.current]: sessionObj,
+        };
+        const hasAnyActiveStu = Object.values(nextStuSessions).some((s) => s?.isActive);
+        const monitorEnabled = studentMonitoringEnabledRef.current;
+
+        setStudentAccounts((prev) => {
+          const prevAcc = prev[studentId] || {
+            id: studentId,
+            studentId,
+            isCustomPassword: false,
+          };
+          return {
+            ...prev,
+            [studentId]: {
+              ...prevAcc,
+              isOnline: hasAnyActiveStu,
+              isSplitScreen: monitorEnabled ? sessionObj.isSplitScreen : prevAcc.isSplitScreen,
+              currentTab: monitorEnabled ? activeTabId : prevAcc.currentTab,
+              currentTabLabel: monitorEnabled ? activeTabLabel : prevAcc.currentTabLabel,
+              currentPageDetail: monitorEnabled ? activePageDetail : prevAcc.currentPageDetail,
+              lastSeenAt: nowIso,
+              activeSessionId: sessionIdRef.current,
+              activeSessions: {
+                ...(prevAcc.activeSessions || {}),
+                [sessionIdRef.current]: sessionObj,
+              },
+            },
+          };
+        });
+
+        return splitCheck;
+      }
+
+      if (userObj.teacherId) {
+        const teacherId = userObj.teacherId;
+        const existingTAcc = teacherAccountsRef.current[teacherId];
+        const nextTchSessions: Record<string, UserSessionInfo> = {
+          ...(existingTAcc?.activeSessions || {}),
+          [sessionIdRef.current]: sessionObj,
+        };
+        const hasAnyActiveTch = Object.values(nextTchSessions).some((s) => s?.isActive);
+
+        setTeacherAccounts((prev) => {
+          const prevAcc = prev[teacherId] || {
+            id: teacherId,
+            teacherId,
+            isCustomPassword: false,
+          };
+          return {
+            ...prev,
+            [teacherId]: {
+              ...prevAcc,
+              isOnline: hasAnyActiveTch,
+              isSplitScreen: sessionObj.isSplitScreen,
+              currentTab: activeTabId,
+              currentTabLabel: activeTabLabel,
+              lastSeenAt: nowIso,
+              activeSessionId: sessionIdRef.current,
+              activeSessions: {
+                ...(prevAcc.activeSessions || {}),
+                [sessionIdRef.current]: sessionObj,
+              },
+            },
+          };
+        });
+
+        return splitCheck;
+      }
+
+      const existingMap = userObj.activeSessions || {};
+      const nextSessionsMap: Record<string, UserSessionInfo> = {
+        ...existingMap,
+        [sessionIdRef.current]: sessionObj,
+      };
+
+      const tempUser: User = { ...userObj, activeSessions: nextSessionsMap };
+      const summary = getUserPresenceSummary(
+        tempUser,
+        userObj.id,
+        Date.now(),
+        isActiveNow
+      );
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === userObj.id
+            ? {
+                ...u,
+                isOnline: summary.isOnline,
+                isSplitScreen: summary.isSplitScreen,
+                currentTab: activeTabId,
+                currentTabLabel: activeTabLabel,
+                lastSeenAt: nowIso,
+                activeSessionId: sessionIdRef.current,
+                activeSessions: {
+                  ...(u.activeSessions || {}),
+                  [sessionIdRef.current]: sessionObj,
+                },
+              }
+            : u
+        )
+      );
+
+      return splitCheck;
+    };
+
+    const initialVisible =
+      typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+    const initialSplit = detectSplitScreen();
+    lastVisibilityActiveRef.current = initialVisible;
+    lastSplitRef.current = initialVisible && initialSplit.isSplit;
+
+    syncMySession(initialVisible, initialSplit.isSplit);
+    if (initialVisible && initialSplit.isSplit && currentUserRef.current) {
+      emitPresenceAlert(
+        currentUserRef.current,
+        'membagi_layar',
+        `${currentUserRef.current.name} terdeteksi sedang membagi layar (split-screen) pada browser.`,
+        { screenInfo: initialSplit.screenInfo }
+      );
+    }
+
+    let lastActiveTickAt = Date.now();
+    let lastHeartbeatSyncAt = Date.now();
+    const docAny = document as Document & {
+      webkitFullscreenElement?: Element | null;
+    };
+    const isDomFullscreenNow = () =>
+      Boolean(document.fullscreenElement || docAny.webkitFullscreenElement);
+    const isViewportFullscreenNow = () => {
+      if (isDomFullscreenNow()) return true;
+      try {
+        if (window.matchMedia?.('(display-mode: fullscreen)')?.matches) return true;
+      } catch {
+        // Ignore matchMedia error
+      }
+      const sw = window.screen?.width || 0;
+      const sh = window.screen?.height || 0;
+      if (sw > 0 && sh > 0) {
+        const isLandscape = window.innerWidth > window.innerHeight;
+        const expW = isLandscape ? Math.max(sw, sh) : Math.min(sw, sh);
+        const expH = isLandscape ? Math.min(sw, sh) : Math.max(sw, sh);
+        return window.innerWidth >= expW - 24 && window.innerHeight >= expH - 24;
+      }
+      return false;
+    };
+    let wasDomFullscreen = isDomFullscreenNow();
+    let wasBrowserFullscreen = isViewportFullscreenNow();
+
+    const isNativeFormPickerFocused = (): boolean => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      if (el.tagName === 'SELECT') return true;
+      if (el.tagName === 'INPUT') {
+        const type = ((el as HTMLInputElement).type || '').toLowerCase();
+        return ['date', 'time', 'month', 'week', 'datetime-local', 'file', 'color'].includes(type);
+      }
+      return false;
+    };
+
+    const markLeftBrowserOrTab = (
+      alertType: AdminAlertType,
+      reasonMessage: string,
+      forceSend: boolean = false
+    ) => {
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      if (lastVisibilityActiveRef.current || forceSend) {
+        lastVisibilityActiveRef.current = false;
+        syncMySession(false, false, true);
+        emitPresenceAlert(userObj, alertType, reasonMessage, {
+          force: forceSend,
+          keepalive: true,
+        });
+      }
+    };
+
+    const checkSleepOrFreezeGap = () => {
+      const now = Date.now();
+      const gapMs = now - lastActiveTickAt;
+      lastActiveTickAt = now;
+      const userObj = currentUserRef.current;
+      if (gapMs >= 18_000 && userObj && lastVisibilityActiveRef.current) {
+        lastVisibilityActiveRef.current = false;
+        const gapSecs = Math.max(1, Math.round(gapMs / 1000));
+        emitPresenceAlert(
+          userObj,
+          'keluar_browser',
+          `${userObj.name} terdeteksi meninggalkan aplikasi / layar HP-tablet terkunci selama ${gapSecs} detik.`,
+          { keepalive: true }
+        );
+      }
+    };
+
+    const markReturnedToBrowser = () => {
+      checkSleepOrFreezeGap();
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      if (document.visibilityState !== 'visible') return;
+      const wasInactive = !lastVisibilityActiveRef.current;
+      lastVisibilityActiveRef.current = true;
+      lastActiveTickAt = Date.now();
+      lastHeartbeatSyncAt = Date.now();
+      const splitRes = detectSplitScreen();
+      lastSplitRef.current = splitRes.isSplit;
+      syncMySession(true, splitRes.isSplit);
+      if (wasInactive) {
+        emitPresenceAlert(
+          userObj,
+          'kembali_aktif',
+          `${userObj.name} kembali aktif di halaman aplikasi.`,
+          { screenInfo: splitRes.screenInfo }
+        );
+      }
+      if (splitRes.isSplit) {
+        emitPresenceAlert(
+          userObj,
+          'membagi_layar',
+          `${userObj.name} kembali membuka aplikasi dalam mode membagi layar (split-screen).`,
+          { screenInfo: splitRes.screenInfo }
+        );
+      }
+    };
+
+    const interval = setInterval(() => {
+      const now = Date.now();
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      if (document.visibilityState === 'visible' && document.hasFocus()) {
+        checkSleepOrFreezeGap();
+        if (now - lastHeartbeatSyncAt >= 90_000) {
+          lastHeartbeatSyncAt = now;
+          syncMySession(true);
+        }
+      } else if (lastVisibilityActiveRef.current) {
+        markLeftBrowserOrTab(
+          'keluar_browser',
+          `${userObj.name} keluar dari fokus tampilan aplikasi di perangkat.`
+        );
+      }
+    }, 4_000);
+
+    const handleVisibility = () => {
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      if (document.visibilityState !== 'visible') {
+        markLeftBrowserOrTab(
+          'keluar_browser',
+          `${userObj.name} keluar dari tampilan web aplikasi / berpindah tab browser.`
+        );
+      } else {
+        markReturnedToBrowser();
+      }
+    };
+
+    // Execute synchronously with zero setTimeout so mobile/tablet OS suspension cannot freeze or cancel detection
+    const handleWindowBlur = () => {
+      if (isPrintingRef.current || isNativeFormPickerFocused()) return;
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      markLeftBrowserOrTab(
+        'keluar_browser',
+        `${userObj.name} keluar dari fokus menu web aplikasi (berpindah tab / membuka aplikasi lain / tab overview).`
+      );
+    };
+
+    const handleWindowFocus = () => {
+      if (document.visibilityState === 'visible') {
+        markReturnedToBrowser();
+      }
+    };
+
+    const handleTouchReturn = () => {
+      if (document.visibilityState === 'visible' && !lastVisibilityActiveRef.current) {
+        markReturnedToBrowser();
+      }
+    };
+
+    const handleKeyDownProctor = (e: KeyboardEvent) => {
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && (key === 't' || key === 'n')) {
+        markLeftBrowserOrTab(
+          'buat_tab_baru',
+          `${userObj.name} terdeteksi menekan pintasan membuat ${
+            key === 't' ? 'tab baru' : 'jendela baru'
+          } (${e.metaKey ? 'Cmd' : 'Ctrl'}+${key.toUpperCase()}).`,
+          true
+        );
+      } else if ((e.ctrlKey || e.metaKey) && key === 'w') {
+        markLeftBrowserOrTab(
+          'keluar_aplikasi',
+          `${userObj.name} menutup tab aplikasi (${e.metaKey ? 'Cmd' : 'Ctrl'}+W).`,
+          true
+        );
+      } else if (e.altKey && key === 'tab') {
+        markLeftBrowserOrTab(
+          'keluar_browser',
+          `${userObj.name} beralih keluar aplikasi menggunakan Alt+Tab.`,
+          true
+        );
+      }
+    };
+
+    const handleFullscreenChange = () => {
+      const isNowDomFs = isDomFullscreenNow();
+      const userObj = currentUserRef.current;
+      if (wasDomFullscreen && !isNowDomFs && userObj) {
+        emitPresenceAlert(
+          userObj,
+          'keluar_aplikasi',
+          `${userObj.name} keluar dari mode layar penuh (Fullscreen).`,
+          { force: true, keepalive: true }
+        );
+      }
+      wasDomFullscreen = isNowDomFs;
+      wasBrowserFullscreen = isViewportFullscreenNow();
+    };
+
+    const handleBeforePrint = () => {
+      isPrintingRef.current = true;
+    };
+    const handleAfterPrint = () => {
+      isPrintingRef.current = false;
+    };
+
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleResize = () => {
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        const userObj = currentUserRef.current;
+        if (!userObj || document.visibilityState !== 'visible') return;
+        const isNowBrowserFs = isViewportFullscreenNow();
+        if (wasBrowserFullscreen && !isNowBrowserFs) {
+          emitPresenceAlert(
+            userObj,
+            'keluar_aplikasi',
+            `${userObj.name} keluar dari mode layar penuh (Fullscreen / F11).`,
+            { force: true, keepalive: true }
+          );
+        }
+        wasBrowserFullscreen = isNowBrowserFs;
+        const splitRes = detectSplitScreen();
+        if (splitRes.isSplit !== lastSplitRef.current) {
+          lastSplitRef.current = splitRes.isSplit;
+          syncMySession(true, splitRes.isSplit);
+          if (splitRes.isSplit) {
+            emitPresenceAlert(
+              userObj,
+              'membagi_layar',
+              `${userObj.name} terdeteksi sedang membagi layar (${splitRes.screenInfo}).`,
+              { screenInfo: splitRes.screenInfo }
+            );
+          }
+        }
+      }, 150);
+    };
+
+    const handleUnloadOrFreeze = () => {
+      const userObj = currentUserRef.current;
+      if (!userObj) return;
+      markLeftBrowserOrTab(
+        'keluar_aplikasi',
+        `${userObj.name} menutup atau keluar dari web aplikasi.`,
+        true
+      );
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    document.addEventListener('webkitvisibilitychange', handleVisibility);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    document.addEventListener('freeze', handleUnloadOrFreeze);
+    document.addEventListener('resume', handleWindowFocus);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('pageshow', handleWindowFocus);
+    window.addEventListener('touchstart', handleTouchReturn, { passive: true });
+    window.addEventListener('keydown', handleKeyDownProctor, true);
+    window.addEventListener('beforeprint', handleBeforePrint);
+    window.addEventListener('afterprint', handleAfterPrint);
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
+    window.visualViewport?.addEventListener('resize', handleResize);
+    window.addEventListener('pagehide', handleUnloadOrFreeze);
+    window.addEventListener('beforeunload', handleUnloadOrFreeze);
+
+    return () => {
+      clearInterval(interval);
+      if (resizeTimer) clearTimeout(resizeTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('webkitvisibilitychange', handleVisibility);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('freeze', handleUnloadOrFreeze);
+      document.removeEventListener('resume', handleWindowFocus);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('pageshow', handleWindowFocus);
+      window.removeEventListener('touchstart', handleTouchReturn);
+      window.removeEventListener('keydown', handleKeyDownProctor, true);
+      window.removeEventListener('beforeprint', handleBeforePrint);
+      window.removeEventListener('afterprint', handleAfterPrint);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
+      window.visualViewport?.removeEventListener('resize', handleResize);
+      window.removeEventListener('pagehide', handleUnloadOrFreeze);
+      window.removeEventListener('beforeunload', handleUnloadOrFreeze);
+    };
+  }, [currentUser?.id, emitPresenceAlert]);
+
+  // Detect dual/multi-place login (2+ active sessions on the same admin account)
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.role === 'siswa' || currentUser.teacherId) return;
+    const me = users.find((u) => u.id === currentUser.id) || currentUser;
+    const summary = getUserPresenceSummary(me, currentUser.id);
+    if (summary.isMultiLogin && !lastMultiLoginRef.current) {
+      lastMultiLoginRef.current = true;
+      const devicesText = summary.activeSessions
+        .map((s) => s.deviceLabel)
+        .filter(Boolean)
+        .join(' & ');
+      emitPresenceAlert(
+        me,
+        'login_ganda',
+        `${me.name} terdeteksi login aktif di ${summary.activeSessionCount} tempat sekaligus${
+          devicesText ? ` (${devicesText})` : ''
+        }.`,
+        { activeSessionCount: summary.activeSessionCount }
+      );
+    } else if (!summary.isMultiLogin) {
+      lastMultiLoginRef.current = false;
+    }
+  }, [currentUser, users, emitPresenceAlert]);
+
+  // Attempt fullscreen on opening and upon first click/tap after login
+  useEffect(() => {
+    const requestFs = () => {
+      try {
+        const docEl = document.documentElement as HTMLElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        };
+        const docAny = document as Document & {
+          webkitFullscreenElement?: Element | null;
+        };
+        if (document.fullscreenElement || docAny.webkitFullscreenElement) return;
+        if (docEl.requestFullscreen) {
+          docEl.requestFullscreen().catch(() => {});
+        } else if (docEl.webkitRequestFullscreen) {
+          Promise.resolve(docEl.webkitRequestFullscreen()).catch(() => {});
+        }
+      } catch {
+        // Ignore browser/iframe fullscreen restrictions
+      }
+    };
+    requestFs();
+    window.addEventListener('click', requestFs, { once: true });
+    window.addEventListener('touchend', requestFs, { once: true });
+    return () => {
+      window.removeEventListener('click', requestFs);
+      window.removeEventListener('touchend', requestFs);
+    };
+  }, [currentUser?.id]);
+
+  const applyDatabasePayload = useCallback((payload: DatabaseBackupPayload) => {
+    suppressAutoSheetsPushUntilRef.current = Date.now() + 5000;
+    dirtySheetsTabsRef.current.clear();
+    const d = payload.data;
+    if (Array.isArray(d.students)) {
+      setStudents(d.students);
+      setCurrentUser((prev) => {
+        if (!prev || prev.role !== 'siswa' || !prev.studentId) return prev;
+        const matched = d.students.find((s) => s.id === prev.studentId);
+        if (!matched || matched.status !== 'aktif') return null;
+        if (
+          matched.name !== prev.name ||
+          matched.classId !== prev.assignedClassId ||
+          matched.nis !== prev.username
+        ) {
+          return {
+            ...prev,
+            name: matched.name,
+            username: matched.nis,
+            assignedClassId: matched.classId,
+          };
+        }
+        return prev;
+      });
+    }
+    if (Array.isArray(d.attendanceRecords)) setAttendanceRecords(d.attendanceRecords);
+    if (Array.isArray(d.categories) && d.categories.length > 0) setCategories(d.categories);
+    if (Array.isArray(d.teachers)) {
+      setTeachers(d.teachers);
+      setCurrentUser((prev) => {
+        if (!prev || !prev.teacherId) return prev;
+        const matched = d.teachers.find((t) => t.id === prev.teacherId);
+        if (!matched || matched.status !== 'aktif') return null;
+        const isApprovedAdmin =
+          matched.isAdmin === true &&
+          matched.adminApprovalStatus !== 'pending' &&
+          matched.adminApprovalStatus !== 'rejected';
+        const nextApproval: User['approvalStatus'] =
+          matched.adminApprovalStatus && matched.adminApprovalStatus !== 'none'
+            ? matched.adminApprovalStatus
+            : isApprovedAdmin
+            ? 'approved'
+            : undefined;
+        const nextRole = matched.assignedClassId ? 'walas' : 'guru';
+        if (
+          matched.name !== prev.name ||
+          matched.badgeNumber !== prev.username ||
+          matched.assignedClassId !== prev.assignedClassId ||
+          matched.email !== prev.email ||
+          isApprovedAdmin !== Boolean(prev.isAdmin) ||
+          nextApproval !== prev.approvalStatus ||
+          nextRole !== prev.role
+        ) {
+          return {
+            ...prev,
+            name: matched.name,
+            username: matched.badgeNumber,
+            email: matched.email,
+            role: nextRole,
+            assignedClassId: matched.assignedClassId,
+            isAdmin: isApprovedAdmin,
+            approvalStatus: nextApproval,
+          };
+        }
+        return prev;
+      });
+    }
+    if (Array.isArray(d.schoolClasses)) setSchoolClasses(d.schoolClasses);
+    if (Array.isArray(d.examSubjects)) setExamSubjects(d.examSubjects);
+    if (Array.isArray(d.examQuestions)) setExamQuestions(d.examQuestions);
+    if (Array.isArray(d.exams)) setExams(d.exams);
+    if (Array.isArray(d.examAttempts)) setExamAttempts(d.examAttempts);
+    if (Array.isArray(d.remedialRecords)) setRemedialRecords(d.remedialRecords);
+    if (d.remedialConfig) setRemedialConfig(d.remedialConfig);
+    if (Array.isArray(d.announcements)) setAnnouncements(d.announcements);
+    if (Array.isArray(d.organizations) && d.organizations.length > 0) setOrganizations(d.organizations);
+    if (d.letterhead && d.letterhead.schoolName) setLetterhead(d.letterhead);
+    if (Array.isArray(d.semesterRanks)) setSemesterRanks(d.semesterRanks);
+    if (d.studentAccounts) setStudentAccounts(d.studentAccounts);
+    if (d.teacherAccounts) setTeacherAccounts(d.teacherAccounts);
+    if (d.studentPortalConfig) setStudentPortalConfig(d.studentPortalConfig);
+    if (d.teacherPortalConfig) setTeacherPortalConfig(d.teacherPortalConfig);
+    if (Array.isArray(d.users) && d.users.length > 0) {
+      setUsers(d.users);
+      setCurrentUser((prev) => {
+        if (!prev || prev.role === 'siswa' || prev.teacherId) return prev;
+        const updated = d.users!.find((u) => u.id === prev.id);
+        if (!updated) return prev;
+        if (
+          updated.role !== 'super_admin' &&
+          (updated.isAdmin !== true ||
+            updated.approvalStatus === 'pending' ||
+            updated.approvalStatus === 'rejected')
+        ) {
+          return null;
+        }
+        return updated;
+      });
+    }
+    if (Array.isArray(d.uploads)) setUploads(d.uploads);
+    if (d.studentPersonalAnnouncements) setStudentPersonalAnnouncements(d.studentPersonalAnnouncements);
+    if (d.menuOrderConfig && Array.isArray(d.menuOrderConfig.menuOrder)) {
+      const mergedOrder = {
+        ...d.menuOrderConfig,
+        menuOrder: mergeWithDefaultMenuOrder(d.menuOrderConfig.menuOrder),
+      };
+      setMenuOrderConfig(mergedOrder);
+      try {
+        window.localStorage?.setItem('alittihad_menu_order_v1', JSON.stringify(mergedOrder));
+      } catch {
+        // ignore storage error
+      }
+    }
+  }, []);
+
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
+  const isApplyingBroadcastRef = useRef<boolean>(false);
+  const lastRemotePulledSigRef = useRef<string>('');
+  const startupSyncPromiseRef = useRef<Promise<void> | null>(null);
+
+  // BroadcastChannel multi-tab sync within the same browser + startup Apps Script pull/seed
+  useEffect(() => {
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+        bc = new BroadcastChannel('alittihad_sheets_db_sync_v1');
+        broadcastChannelRef.current = bc;
+        bc.onmessage = (ev) => {
+          const msg = ev.data as {
+            senderSessionId?: string;
+            type?: string;
+            payload?: DatabaseBackupPayload['data'];
+          } | null;
+          if (!msg || msg.senderSessionId === sessionIdRef.current || msg.type !== 'STATE_SYNC' || !msg.payload) {
+            return;
+          }
+          isApplyingBroadcastRef.current = true;
+          applyDatabasePayload({
+            schemaVersion: '3.0-gsheets',
+            backupId: 'bc-sync',
+            schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+            exportedAt: new Date().toISOString(),
+            exportedBy: 'Tab Lain',
+            mode: 'full',
+            counts: {
+              students: msg.payload.students?.length || 0,
+              attendanceRecords: msg.payload.attendanceRecords?.length || 0,
+              teachers: msg.payload.teachers?.length || 0,
+              examQuestions: msg.payload.examQuestions?.length || 0,
+              exams: msg.payload.exams?.length || 0,
+              examAttempts: msg.payload.examAttempts?.length || 0,
+              remedialRecords: msg.payload.remedialRecords?.length || 0,
+            },
+            data: msg.payload,
+          });
+          setTimeout(() => {
+            isApplyingBroadcastRef.current = false;
+          }, 250);
+        };
+      }
+    } catch {
+      // BroadcastChannel unsupported
+    }
+
+    // Automatic startup sync if Apps Script Web App bridge URL is configured
+    const cfg = gsheetsConfigRef.current;
+    if (isValidAppsScriptUrl(cfg.appsScriptUrl) && cfg.spreadsheetId) {
+      setIsDbSyncing(true);
+      const startupPromise = inspectViaAppsScript(cfg.appsScriptUrl!, cfg.spreadsheetId)
+        .then(async (inspection) => {
+          if (inspection.existingDbTabsCount > 0 && inspection.totalRows > 0) {
+            const pulled = await pullTablesViaAppsScript(
+              cfg.appsScriptUrl!,
+              cfg.spreadsheetId,
+              backupDataRef.current,
+              {
+                schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+                pulledBy: 'Startup Apps Script',
+              }
+            );
+            applyDatabasePayload(pulled.payload);
+            const nextCfg: GoogleSheetsSyncConfig = {
+              ...gsheetsConfigRef.current,
+              lastSheetsDbPullAt: new Date().toISOString(),
+            };
+            saveGoogleSheetsConfig(nextCfg);
+            setGsheetsConfig(nextCfg);
+          } else {
+            // Remote sheet has no populated DB_* tables yet — seed all 18 tabs automatically
+            const pushRes = await pushTablesViaAppsScript(
+              cfg.appsScriptUrl!,
+              cfg.spreadsheetId,
+              backupDataRef.current,
+              {
+                schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+                syncedBy: 'Inisialisasi Otomatis Apps Script',
+              }
+            );
+            const nextCfg: GoogleSheetsSyncConfig = {
+              ...gsheetsConfigRef.current,
+              lastSheetsDbPushAt: pushRes.syncedAt,
+              lastSheetsDbPushSummary: `${pushRes.totalRows.toLocaleString('id-ID')} baris di ${pushRes.syncedTabs} tab • Init`,
+            };
+            saveGoogleSheetsConfig(nextCfg);
+            setGsheetsConfig(nextCfg);
+          }
+          setLastSheetsSyncError(null);
+        })
+        .catch((err) => {
+          setLastSheetsSyncError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          setIsDbSyncing(false);
+        });
+      startupSyncPromiseRef.current = startupPromise;
+    }
+
+    return () => {
+      if (bc) {
+        bc.close();
+        broadcastChannelRef.current = null;
+      }
+    };
+  }, [applyDatabasePayload]);
+
+  // Save offline mirrors to localStorage for all 18 Google Sheets tables + alerts
+  useEffect(() => {
+    StorageService.saveUsers(users);
+  }, [users]);
+
+  useEffect(() => {
+    StorageService.saveStudents(students);
+  }, [students]);
+
+  useEffect(() => {
+    StorageService.saveTeachers(teachers);
+  }, [teachers]);
+
+  useEffect(() => {
+    StorageService.saveSchoolClasses(schoolClasses);
+  }, [schoolClasses]);
+
+  useEffect(() => {
+    StorageService.saveCategories(categories);
+  }, [categories]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      StorageService.saveAttendance(attendanceRecords);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [attendanceRecords]);
+
+  useEffect(() => {
+    StorageService.saveUploads(uploads);
+  }, [uploads]);
+
+  useEffect(() => {
+    StorageService.saveAnnouncements(announcements);
+  }, [announcements]);
+
+  useEffect(() => {
+    StorageService.saveOrganizations(organizations);
+  }, [organizations]);
+
+  useEffect(() => {
+    StorageService.saveStudentAccounts(studentAccounts);
+  }, [studentAccounts]);
+
+  useEffect(() => {
+    StorageService.saveStudentPortalConfig(studentPortalConfig);
+  }, [studentPortalConfig]);
+
+  useEffect(() => {
+    StorageService.saveStudentPersonalAnnouncements(studentPersonalAnnouncements);
+  }, [studentPersonalAnnouncements]);
+
+  useEffect(() => {
+    StorageService.saveExamSubjects(examSubjects);
+  }, [examSubjects]);
+
+  useEffect(() => {
+    StorageService.saveExamQuestions(examQuestions);
+  }, [examQuestions]);
+
+  useEffect(() => {
+    StorageService.saveExams(exams);
+  }, [exams]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      StorageService.saveExamAttempts(examAttempts);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [examAttempts]);
+
+  useEffect(() => {
+    StorageService.saveSemesterRanks(semesterRanks);
+  }, [semesterRanks]);
+
+  useEffect(() => {
+    StorageService.saveTeacherAccounts(teacherAccounts);
+  }, [teacherAccounts]);
+
+  useEffect(() => {
+    StorageService.saveTeacherPortalConfig(teacherPortalConfig);
+  }, [teacherPortalConfig]);
+
+  useEffect(() => {
+    StorageService.saveRemedialRecords(remedialRecords);
+  }, [remedialRecords]);
+
+  useEffect(() => {
+    StorageService.saveRemedialConfig(remedialConfig);
+  }, [remedialConfig]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      StorageService.savePresenceAlerts(presenceAlerts);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [presenceAlerts]);
+
+  useEffect(() => {
+    StorageService.saveNotifications(notifications);
+  }, [notifications]);
+
+  useEffect(() => {
+    StorageService.saveLetterhead(letterhead);
+  }, [letterhead]);
+
+  // Periodic Auto-Backup & Auto-Sync to Google Sheets (Super Admin only, when Google Sheets session is connected)
+  const backupDataBundle = useMemo<DatabaseBackupPayload['data']>(
+    () => ({
+      students,
+      attendanceRecords,
+      categories,
+      teachers,
+      schoolClasses,
+      examSubjects,
+      examQuestions,
+      exams,
+      examAttempts,
+      remedialRecords,
+      remedialConfig,
+      announcements,
+      organizations,
+      letterhead,
+      semesterRanks,
+      studentAccounts,
+      teacherAccounts,
+      studentPortalConfig,
+      teacherPortalConfig,
+      users,
+      uploads,
+      studentPersonalAnnouncements,
+      menuOrderConfig,
+    }),
+    [
+      students,
+      attendanceRecords,
+      categories,
+      teachers,
+      schoolClasses,
+      examSubjects,
+      examQuestions,
+      exams,
+      examAttempts,
+      remedialRecords,
+      remedialConfig,
+      announcements,
+      organizations,
+      letterhead,
+      semesterRanks,
+      studentAccounts,
+      teacherAccounts,
+      studentPortalConfig,
+      teacherPortalConfig,
+      users,
+      uploads,
+      studentPersonalAnnouncements,
+      menuOrderConfig,
+    ]
+  );
+  const backupDataRef = useRef(backupDataBundle);
+  backupDataRef.current = backupDataBundle;
+  const gsheetsConfigRef = useRef(gsheetsConfig);
+  gsheetsConfigRef.current = gsheetsConfig;
+  const schoolNameRef = useRef(letterhead.schoolName);
+  schoolNameRef.current = letterhead.schoolName;
+
+  const prevSheetsSignaturesRef = useRef<Record<DbSheetTabKey, string> | null>(null);
+  const dirtySheetsTabsRef = useRef<Set<DbSheetTabKey>>(new Set());
+  const isSheetsPushingRef = useRef<boolean>(false);
+  const sheetsPushBackoffUntilRef = useRef<number>(0);
+  const suppressAutoSheetsPushUntilRef = useRef<number>(0);
+  const realtimeSheetsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const pullFromGoogleSheets = useCallback(async (): Promise<void> => {
+    const cfg = gsheetsConfigRef.current;
+    const targetId = cfg.spreadsheetId;
+    if (!targetId) {
+      throw new Error('ID Spreadsheet target belum dikonfigurasi.');
+    }
+    if (!isValidAppsScriptUrl(cfg.appsScriptUrl)) {
+      throw new Error('URL Web App Apps Script (/exec) belum dikonfigurasi pada menu Database.');
+    }
+    setIsSheetsSyncing(true);
+    try {
+      const pulled = await pullTablesViaAppsScript(
+        cfg.appsScriptUrl!,
+        targetId,
+        backupDataRef.current,
+        {
+          schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+          pulledBy: currentUserRef.current?.name || 'Apps Script Bridge',
+        }
+      );
+      applyDatabasePayload(pulled.payload);
+      const nextCfg: GoogleSheetsSyncConfig = {
+        ...gsheetsConfigRef.current,
+        lastSheetsDbPullAt: new Date().toISOString(),
+      };
+      saveGoogleSheetsConfig(nextCfg);
+      setGsheetsConfig(nextCfg);
+      setLastSheetsSyncError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLastSheetsSyncError(msg);
+      throw err;
+    } finally {
+      setIsSheetsSyncing(false);
+    }
+  }, [applyDatabasePayload]);
+
+  const flushDirtySheetsTabs = useCallback(async () => {
+    if (realtimeSheetsTimerRef.current) {
+      clearTimeout(realtimeSheetsTimerRef.current);
+      realtimeSheetsTimerRef.current = null;
+    }
+    if (isSheetsPushingRef.current) return;
+    if (Date.now() < sheetsPushBackoffUntilRef.current) return;
+
+    const user = currentUserRef.current;
+    const cfg = gsheetsConfigRef.current;
+    const hasBridge = isValidAppsScriptUrl(cfg.appsScriptUrl);
+    if (
+      !user ||
+      cfg.autoSheetsDbSyncEnabled === false ||
+      cfg.autoSheetsDbRealtimeOnChange === false ||
+      !cfg.spreadsheetId ||
+      !hasBridge
+    ) {
+      dirtySheetsTabsRef.current.clear();
+      return;
+    }
+
+    const changedKeys = Array.from(dirtySheetsTabsRef.current);
+    if (changedKeys.length === 0) return;
+    dirtySheetsTabsRef.current.clear();
+
+    // If no full initial push has ever completed, push all 18 tabs so nothing is missing in Sheets
+    const needsFullInitialPush = !cfg.lastSheetsDbPushAt;
+
+    isSheetsPushingRef.current = true;
+    setIsSheetsSyncing(true);
+    try {
+      const res = await pushTablesViaAppsScript(
+        cfg.appsScriptUrl!,
+        cfg.spreadsheetId,
+        backupDataRef.current,
+        {
+          schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+          syncedBy: `${user.name} (${needsFullInitialPush ? 'Init + Real-Time' : 'Otomatis'})`,
+          onlyTabKeys: needsFullInitialPush ? undefined : changedKeys,
+        }
+      );
+
+      const tabPreview = res.syncedTabNames.slice(0, 3).join(', ');
+      const extraTabs =
+        res.syncedTabNames.length > 3 ? ` +${res.syncedTabNames.length - 3} tab` : '';
+      const latestCfg: GoogleSheetsSyncConfig = {
+        ...gsheetsConfigRef.current,
+        lastSheetsDbPushAt: res.syncedAt,
+        lastSheetsDbPushSummary: `${tabPreview}${extraTabs} (${res.totalRows.toLocaleString('id-ID')} baris) • Otomatis`,
+      };
+      saveGoogleSheetsConfig(latestCfg);
+      setGsheetsConfig(latestCfg);
+      setLastSheetsSyncError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      changedKeys.forEach((k) => dirtySheetsTabsRef.current.add(k));
+      sheetsPushBackoffUntilRef.current = Date.now() + 15_000;
+      setLastSheetsSyncError(msg);
+      console.warn('Auto-sync Apps Script gagal, akan mencoba ulang:', err);
+    } finally {
+      isSheetsPushingRef.current = false;
+      setIsSheetsSyncing(false);
+      if (
+        dirtySheetsTabsRef.current.size > 0 &&
+        Date.now() >= sheetsPushBackoffUntilRef.current
+      ) {
+        realtimeSheetsTimerRef.current = setTimeout(() => {
+          void flushDirtySheetsTabs();
+        }, 900);
+      }
+    }
+  }, []);
+
+  // Immediate change-triggered sync into Google Sheets (~2s debounce per changed tab) + BroadcastChannel
+  useEffect(() => {
+    const nextSigs = computeSheetsTabSignatures(backupDataBundle);
+    const prevSigs = prevSheetsSignaturesRef.current;
+    prevSheetsSignaturesRef.current = nextSigs;
+
+    if (!prevSigs) return;
+
+    const changedKeys = (Object.keys(nextSigs) as DbSheetTabKey[]).filter(
+      (k) => nextSigs[k] !== prevSigs[k]
+    );
+    if (changedKeys.length === 0) return;
+
+    if (!isApplyingBroadcastRef.current && broadcastChannelRef.current) {
+      const sigStr = Object.values(nextSigs).join('|');
+      if (sigStr !== lastRemotePulledSigRef.current) {
+        lastRemotePulledSigRef.current = sigStr;
+        try {
+          broadcastChannelRef.current.postMessage({
+            senderSessionId: sessionIdRef.current,
+            type: 'STATE_SYNC',
+            payload: backupDataBundle,
+          });
+        } catch {
+          // ignore serialization errors if any
+        }
+      }
+    }
+
+    if (Date.now() < suppressAutoSheetsPushUntilRef.current) return;
+
+    const cfg = gsheetsConfigRef.current;
+    const user = currentUserRef.current;
+    const hasBridge = isValidAppsScriptUrl(cfg.appsScriptUrl);
+    if (
+      !user ||
+      cfg.autoSheetsDbSyncEnabled === false ||
+      cfg.autoSheetsDbRealtimeOnChange === false ||
+      !cfg.spreadsheetId ||
+      !hasBridge
+    ) {
+      return;
+    }
+
+    changedKeys.forEach((k) => dirtySheetsTabsRef.current.add(k));
+    if (realtimeSheetsTimerRef.current) {
+      clearTimeout(realtimeSheetsTimerRef.current);
+    }
+    const waitMs = Math.max(2000, sheetsPushBackoffUntilRef.current - Date.now());
+    realtimeSheetsTimerRef.current = setTimeout(() => {
+      void flushDirtySheetsTabs();
+    }, waitMs);
+  }, [backupDataBundle, flushDirtySheetsTabs]);
+
+  useEffect(() => {
+    return () => {
+      if (realtimeSheetsTimerRef.current) {
+        clearTimeout(realtimeSheetsTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Periodic + initial full sync when Apps Script URL is active
+  useEffect(() => {
+    if (
+      !currentUser ||
+      gsheetsConfig.autoSheetsDbSyncEnabled === false ||
+      !gsheetsConfig.spreadsheetId ||
+      !isValidAppsScriptUrl(gsheetsConfig.appsScriptUrl)
+    ) {
+      return;
+    }
+
+    const checkAndSync = async () => {
+      if (startupSyncPromiseRef.current) {
+        try {
+          await startupSyncPromiseRef.current;
+        } catch {
+          // ignore startup errors here
+        }
+      }
+      const latestCfg = gsheetsConfigRef.current;
+      if (!isValidAppsScriptUrl(latestCfg.appsScriptUrl) || isSheetsPushingRef.current) {
+        return;
+      }
+      const periodicMinutes = latestCfg.autoSheetsDbSyncIntervalMinutes ?? 30;
+      const lastPushMs = latestCfg.lastSheetsDbPushAt
+        ? new Date(latestCfg.lastSheetsDbPushAt).getTime()
+        : 0;
+      const lastPullMs = latestCfg.lastSheetsDbPullAt
+        ? new Date(latestCfg.lastSheetsDbPullAt).getTime()
+        : 0;
+      const neverPushed = !lastPushMs && !lastPullMs;
+      const intervalElapsed =
+        periodicMinutes > 0 &&
+        lastPushMs > 0 &&
+        Date.now() - lastPushMs >= Math.max(15, periodicMinutes) * 60 * 1000;
+
+      if (!neverPushed && !intervalElapsed) return;
+
+      isSheetsPushingRef.current = true;
+      setIsSheetsSyncing(true);
+      try {
+        const res = await pushTablesViaAppsScript(
+          latestCfg.appsScriptUrl!,
+          latestCfg.spreadsheetId,
+          backupDataRef.current,
+          {
+            schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+            syncedBy: `${currentUser.name} (${neverPushed ? 'Init Apps Script' : 'Berkala'})`,
+          }
+        );
+        const updatedCfg: GoogleSheetsSyncConfig = {
+          ...gsheetsConfigRef.current,
+          lastSheetsDbPushAt: res.syncedAt,
+          lastSheetsDbPushSummary: `${res.totalRows.toLocaleString('id-ID')} baris di ${res.syncedTabs} tab • Otomatis`,
+        };
+        saveGoogleSheetsConfig(updatedCfg);
+        setGsheetsConfig(updatedCfg);
+        setLastSheetsSyncError(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLastSheetsSyncError(msg);
+      } finally {
+        isSheetsPushingRef.current = false;
+        setIsSheetsSyncing(false);
+      }
+    };
+
+    void checkAndSync();
+    const timer = setInterval(checkAndSync, 60_000);
+    return () => clearInterval(timer);
+  }, [
+    currentUser,
+    gsheetsConfig.autoSheetsDbSyncEnabled,
+    gsheetsConfig.autoSheetsDbSyncIntervalMinutes,
+    gsheetsConfig.spreadsheetId,
+    gsheetsConfig.appsScriptUrl,
+  ]);
+
+  // Keep organization/OSIS & subject attendance strictly isolated from daily school attendance
+  const academicRecords = useMemo(
+    () =>
+      attendanceRecords.filter(
+        (r) => !r.categoryId.startsWith('org-') && !isSubjectAttendanceCategoryId(r.categoryId)
+      ),
+    [attendanceRecords]
+  );
+
+  const subjectAttendanceRecords = useMemo(
+    () => attendanceRecords.filter((r) => isSubjectAttendanceCategoryId(r.categoryId)),
+    [attendanceRecords]
+  );
+
+  const totalAlpaToday = academicRecords.filter(
+    (r) => r.date === todayStr && r.status === 'alpa' && !r.notifiedParent
+  ).length;
+
+  // Attendance Handlers (deterministic 1 record per student + category/meeting + date)
+  const handleAddAttendance = useCallback((recordData: Omit<AttendanceRecord, 'id'>) => {
+    const scopeKey = recordData.meetingId
+      ? `${recordData.categoryId}_${recordData.meetingId}`
+      : recordData.categoryId;
+    const deterministicId = sanitizeDocId(
+      `${recordData.studentId}_${scopeKey}_${recordData.date}`,
+      'att'
+    );
+    const newRecord: AttendanceRecord = {
+      ...recordData,
+      id: deterministicId,
+    };
+    setAttendanceRecords((prev) => {
+      const filtered = prev.filter(
+        (r) =>
+          r.id !== deterministicId &&
+          !(
+            r.studentId === newRecord.studentId &&
+            r.categoryId === newRecord.categoryId &&
+            (r.meetingId || '') === (newRecord.meetingId || '') &&
+            r.date === newRecord.date
+          )
+      );
+      return [newRecord, ...filtered];
+    });
+  }, []);
+
+  const handleBatchAddAttendance = useCallback(async (recordsData: Omit<AttendanceRecord, 'id'>[]) => {
+    if (recordsData.length === 0) return;
+    const newRecords: AttendanceRecord[] = recordsData.map((rec) => {
+      const scopeKey = rec.meetingId ? `${rec.categoryId}_${rec.meetingId}` : rec.categoryId;
+      return {
+        ...rec,
+        id: sanitizeDocId(`${rec.studentId}_${scopeKey}_${rec.date}`, 'att'),
+      };
+    });
+    const newIdSet = new Set(newRecords.map((r) => r.id));
+    setAttendanceRecords((prev) => {
+      const remaining = prev.filter((r) => !newIdSet.has(r.id));
+      return [...newRecords, ...remaining];
+    });
+  }, []);
+
+  const handleQuickMarkAbsent = useCallback(
+    (student: Student, status: 'izin' | 'sakit' | 'alpa', categoryId?: string) => {
+      const cat =
+        categories.find((c) => c.id === categoryId) ||
+        categories.find((c) => c.code === 'PAGI') ||
+        categories[0];
+      if (!cat) return;
+      const now = new Date();
+      const timeStr = now.toLocaleTimeString('id-ID', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      handleAddAttendance({
+        studentId: student.id,
+        studentNis: student.nis,
+        studentName: student.name,
+        classId: student.classId,
+        categoryId: cat.id,
+        categoryName: cat.name,
+        date: getLocalDateStr(now),
+        time: timeStr,
+        status,
+        notes:
+          status === 'sakit'
+            ? 'Sakit (dicatat dari monitoring)'
+            : status === 'izin'
+            ? 'Izin (dicatat dari monitoring)'
+            : 'Alpa (dicatat dari monitoring)',
+        method: 'manual',
+        verifiedBy: currentUser?.name || 'Admin',
+        notifiedParent: false,
+      });
+    },
+    [categories, currentUser?.name, handleAddAttendance]
+  );
+
+  const handleBulkImportAttendance = useCallback(
+    async (imported: Omit<AttendanceRecord, 'id'>[], fileName = 'upload_presensi.xlsx') => {
+      if (!currentUser || imported.length === 0) return;
+      const batchId = sanitizeDocId(`${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'upl-att');
+      const newRecords: AttendanceRecord[] = imported.map((rec, idx) => ({
+        ...rec,
+        id: sanitizeDocId(`${rec.studentNis}-${rec.date}-${idx}-${Date.now()}`, 'att'),
+        uploadBatchId: batchId,
+      }));
+
+      setAttendanceRecords((prev) => [...newRecords, ...prev]);
+
+      const batchLog: SharedUploadBatch = {
+        id: batchId,
+        title: `Upload Presensi Excel (${newRecords.length} data)`,
+        fileName,
+        dataType: 'attendance',
+        recordCount: newRecords.length,
+        targetIds: newRecords.map((r) => r.id).slice(0, 950),
+        uploadedBy: currentUser.username,
+        uploadedByName: currentUser.name,
+        uploadedAt: new Date().toISOString(),
+        notes: `Import massal ${newRecords.length} catatan kehadiran ke Database Google Sheets.`,
+      };
+      setUploads((prev) => [batchLog, ...prev]);
+    },
+    [currentUser]
+  );
+
+  const handleUpdateStatus = useCallback((recordId: string, newStatus: AttendanceStatus, notes?: string) => {
+    setAttendanceRecords((prev) =>
+      prev.map((r) => {
+        if (r.id === recordId) {
+          return {
+            ...r,
+            status: newStatus,
+            notes: notes !== undefined ? notes : r.notes,
+            notifiedParent: newStatus !== 'hadir' ? r.notifiedParent : false,
+          };
+        }
+        return r;
+      })
+    );
+  }, []);
+
+  const handleDeleteRecord = useCallback((recordId: string) => {
+    setAttendanceRecords((prev) => prev.filter((r) => r.id !== recordId));
+  }, []);
+
+  const handleDeleteRecordsBulk = useCallback(async (recordIds: string[]) => {
+    const idSet = new Set(recordIds);
+    setAttendanceRecords((prev) => prev.filter((r) => !idSet.has(r.id)));
+  }, []);
+
+  const handleClearAllAttendance = useCallback(async () => {
+    setAttendanceRecords([]);
+    StorageService.saveAttendance([]);
+  }, []);
+
+  // Student Handlers
+  const handleAddStudent = useCallback((data: Omit<Student, 'id' | 'qrCodeData' | 'createdDate'>) => {
+    const cleanNis = data.nis.trim();
+    const newStudent: Student = {
+      ...data,
+      nis: cleanNis,
+      id: sanitizeDocId(`${cleanNis}-${Date.now()}`, 'std'),
+      qrCodeData: cleanNis,
+      createdDate: new Date().toISOString().split('T')[0],
+    };
+
+    setStudents((prev) => [newStudent, ...prev]);
+  }, []);
+
+  const handleUpdateStudent = useCallback((id: string, data: Partial<Student>) => {
+    const existing = studentsRef.current.find((s) => s.id === id);
+    if (existing) {
+      const updated: Student = { ...existing, ...data };
+      if (data.nis !== undefined || data.nisn !== undefined) {
+        updated.qrCodeData = updated.nis.trim();
+      }
+      setStudents((prev) => prev.map((s) => (s.id === id ? updated : s)));
+      return;
+    }
+    setStudents((prev) =>
+      prev.map((s) => {
+        if (s.id === id) {
+          const updated: Student = { ...s, ...data };
+          if (data.nis !== undefined || data.nisn !== undefined) {
+            updated.qrCodeData = updated.nis.trim();
+          }
+          return updated;
+        }
+        return s;
+      })
+    );
+  }, []);
+
+  const handleBulkUpdateStudents = useCallback(
+    async (ids: string[], updates: Partial<Student>) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      setStudents((prev) =>
+        prev.map((s) => {
+          if (!idSet.has(s.id)) return s;
+          return {
+            ...s,
+            ...updates,
+            ...(updates.nis !== undefined ? { qrCodeData: updates.nis.trim() } : {}),
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const handleDeleteStudent = useCallback((id: string) => {
+    setStudents((prev) => prev.filter((s) => s.id !== id));
+    setAttendanceRecords((prev) => prev.filter((r) => r.studentId !== id));
+  }, []);
+
+  const handleDeleteStudentsBulk = useCallback(async (ids: string[]) => {
+    const idSet = new Set(ids);
+    setStudents((prev) => prev.filter((s) => !idSet.has(s.id)));
+    setAttendanceRecords((prev) => prev.filter((r) => !idSet.has(r.studentId)));
+  }, []);
+
+  const handleDeleteStudentsByClass = useCallback(
+    async (classId: string) => {
+      const targetIds = students.filter((s) => s.classId === classId).map((s) => s.id);
+      if (targetIds.length === 0) return;
+      await handleDeleteStudentsBulk(targetIds);
+    },
+    [students, handleDeleteStudentsBulk]
+  );
+
+  const handleClearAllStudents = useCallback(async () => {
+    setStudents([]);
+    setAttendanceRecords([]);
+  }, []);
+
+  const handleBulkImportStudents = useCallback(
+    async (
+      imported: Omit<Student, 'id' | 'qrCodeData' | 'createdDate'>[],
+      fileName = 'upload_siswa.xlsx'
+    ) => {
+      if (!currentUser || imported.length === 0) return;
+      const today = new Date().toISOString().split('T')[0];
+      const batchId = sanitizeDocId(`${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'upl-std');
+
+      // Upsert by matching existing NIS if present, otherwise deterministic sanitized ID
+      const existingByNis = new Map(students.map((s) => [s.nis.trim(), s]));
+      const upserted: Student[] = imported.map((data) => {
+        const cleanNis = data.nis.trim();
+        const existing = existingByNis.get(cleanNis);
+        const id = existing ? existing.id : sanitizeDocId(cleanNis, 'std');
+        return {
+          ...data,
+          nis: cleanNis,
+          id,
+          qrCodeData: cleanNis,
+          createdDate: existing?.createdDate || today,
+          uploadBatchId: batchId,
+        };
+      });
+
+      const upsertMap = new Map(upserted.map((s) => [s.id, s]));
+      setStudents((prev) => {
+        const remaining = prev.filter((s) => !upsertMap.has(s.id));
+        return [...upserted, ...remaining];
+      });
+
+      const batchLog: SharedUploadBatch = {
+        id: batchId,
+        title: `Upload Master Siswa (${upserted.length} santri)`,
+        fileName,
+        dataType: 'students',
+        recordCount: upserted.length,
+        targetIds: upserted.map((s) => s.id).slice(0, 950),
+        uploadedBy: currentUser.username,
+        uploadedByName: currentUser.name,
+        uploadedAt: new Date().toISOString(),
+        notes: `Sinkronisasi massal ${upserted.length} data siswa ke Database Google Sheets.`,
+      };
+      setUploads((prev) => [batchLog, ...prev]);
+    },
+    [currentUser, students]
+  );
+
+  // Shared Note / Upload Log Handlers
+  const handleCreateSharedNote = useCallback(
+    async (title: string, notes: string) => {
+      if (!currentUser) return;
+      const noteBatch: SharedUploadBatch = {
+        id: sanitizeDocId(`${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'upl-doc'),
+        title,
+        fileName: 'catatan-admin-bersama',
+        dataType: 'document',
+        recordCount: 1,
+        targetIds: [],
+        uploadedBy: currentUser.username,
+        uploadedByName: currentUser.name,
+        uploadedAt: new Date().toISOString(),
+        notes,
+      };
+      setUploads((prev) => [noteBatch, ...prev]);
+    },
+    [currentUser]
+  );
+
+  const handleDeleteUploadBatch = useCallback(
+    async (batch: SharedUploadBatch, removeLinkedRecords: boolean) => {
+      setUploads((prev) => prev.filter((u) => u.id !== batch.id));
+      if (removeLinkedRecords && batch.targetIds && batch.targetIds.length > 0) {
+        const targetSet = new Set(batch.targetIds);
+        if (batch.dataType === 'students') {
+          setStudents((prev) => prev.filter((s) => !targetSet.has(s.id)));
+          setAttendanceRecords((prev) => prev.filter((r) => !targetSet.has(r.studentId)));
+        } else if (batch.dataType === 'attendance') {
+          setAttendanceRecords((prev) => prev.filter((r) => !targetSet.has(r.id)));
+        }
+      }
+    },
+    []
+  );
+
+  // Student Organization Handlers (OSIS, etc.)
+  const handleSaveOrganization = useCallback(async (org: StudentOrganization) => {
+    setOrganizations((prev) => {
+      const exists = prev.some((o) => o.id === org.id);
+      if (exists) {
+        return prev.map((o) => (o.id === org.id ? org : o));
+      }
+      return [...prev, org];
+    });
+  }, []);
+
+  const handleDeleteOrganization = useCallback(async (orgId: string) => {
+    setOrganizations((prev) => prev.filter((o) => o.id !== orgId));
+  }, []);
+
+  // Shared Announcement / Note Handlers
+  const handleSaveAnnouncement = useCallback(async (item: SharedAnnouncement) => {
+    setAnnouncements((prev) => {
+      const exists = prev.some((a) => a.id === item.id);
+      const next = exists ? prev.map((a) => (a.id === item.id ? item : a)) : [item, ...prev];
+      return [...next].sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+    });
+  }, []);
+
+  const handleDeleteAnnouncement = useCallback(async (annId: string) => {
+    setAnnouncements((prev) => prev.filter((a) => a.id !== annId));
+  }, []);
+
+  // Student Portal & Accounts Handlers
+  const handleSaveStudentAccount = useCallback(async (account: StudentAccountRecord) => {
+    let safeAccount = account;
+    if (
+      currentUserRef.current?.role !== 'super_admin' &&
+      Array.isArray(account.allowedMenus)
+    ) {
+      const prevAllowed = studentAccountsRef.current[account.studentId]?.allowedMenus;
+      const hadMapel = Array.isArray(prevAllowed)
+        ? prevAllowed.includes('rekap_mapel')
+        : (studentPortalConfigRef.current.allowedStudentMenus || []).includes('rekap_mapel');
+      const filteredMenus = account.allowedMenus.filter((m) => m !== 'rekap_mapel');
+      if (hadMapel) filteredMenus.push('rekap_mapel');
+      safeAccount = { ...account, allowedMenus: filteredMenus };
+    }
+    setStudentAccounts((prev) => ({
+      ...prev,
+      [safeAccount.studentId]: safeAccount,
+    }));
+  }, []);
+
+  const handleSaveStudentPortalConfig = useCallback(async (config: StudentPortalConfig) => {
+    let safeConfig = config;
+    if (
+      currentUserRef.current?.role !== 'super_admin' &&
+      Array.isArray(config.allowedStudentMenus)
+    ) {
+      const hadMapel = (studentPortalConfigRef.current.allowedStudentMenus || []).includes(
+        'rekap_mapel'
+      );
+      const filteredMenus = config.allowedStudentMenus.filter((m) => m !== 'rekap_mapel');
+      if (hadMapel) filteredMenus.push('rekap_mapel');
+      safeConfig = { ...config, allowedStudentMenus: filteredMenus };
+    }
+    setStudentPortalConfig(safeConfig);
+  }, []);
+
+  const handleSavePersonalAnnouncement = useCallback(
+    async (item: StudentPersonalAnnouncement) => {
+      setStudentPersonalAnnouncements((prev) => ({
+        ...prev,
+        [item.studentId]: item,
+      }));
+    },
+    []
+  );
+
+  const handleBatchSavePersonalAnnouncements = useCallback(
+    async (items: StudentPersonalAnnouncement[]) => {
+      if (items.length === 0) return;
+      setStudentPersonalAnnouncements((prev) => {
+        const next = { ...prev };
+        items.forEach((it) => {
+          next[it.studentId] = it;
+        });
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleDeletePersonalAnnouncement = useCallback(async (studentId: string) => {
+    setStudentPersonalAnnouncements((prev) => {
+      const next = { ...prev };
+      delete next[studentId];
+      return next;
+    });
+  }, []);
+
+  const syncWalasForClass = useCallback(
+    async (className: string, walasUserId?: string, previousClassName?: string) => {
+      let hasChanges = false;
+      const nextUsersList: User[] = usersRef.current.map((u): User => {
+        const wasThisClass =
+          u.assignedClassId === className ||
+          (previousClassName ? u.assignedClassId === previousClassName : false);
+
+        if (walasUserId && u.id === walasUserId) {
+          const existingMenus = Array.isArray(u.allowedMenus)
+            ? u.allowedMenus
+            : DEFAULT_WALAS_MENUS;
+          const nextMenus =
+            u.role === 'super_admin'
+              ? u.allowedMenus
+              : existingMenus.includes('walas')
+              ? existingMenus
+              : ['walas', ...existingMenus];
+          hasChanges = true;
+          return {
+            ...u,
+            role: u.role === 'super_admin' ? 'super_admin' : 'walas',
+            assignedClassId: className,
+            allowedMenus: nextMenus,
+          };
+        }
+
+        if (wasThisClass) {
+          hasChanges = true;
+          return {
+            ...u,
+            assignedClassId: undefined,
+          };
+        }
+
+        return u;
+      });
+
+      if (hasChanges) {
+        setUsers(nextUsersList);
+      }
+    },
+    []
+  );
+
+  const handleSaveSchoolClass = useCallback(
+    async (cls: SchoolClass, previousName?: string) => {
+      setSchoolClasses((prev) => {
+        const exists = prev.some((c) => c.id === cls.id);
+        const next = exists ? prev.map((c) => (c.id === cls.id ? cls : c)) : [...prev, cls];
+        return next.sort((a, b) => a.name.localeCompare(b.name));
+      });
+
+      if (previousName && previousName !== cls.name) {
+        setStudents((prev) =>
+          prev.map((s) => (s.classId === previousName ? { ...s, classId: cls.name } : s))
+        );
+        setAttendanceRecords((prev) =>
+          prev.map((r) => (r.classId === previousName ? { ...r, classId: cls.name } : r))
+        );
+      }
+
+      await syncWalasForClass(cls.name, cls.walasUserId, previousName);
+    },
+    [syncWalasForClass]
+  );
+
+  const handleDeleteSchoolClass = useCallback(async (cls: SchoolClass) => {
+    setSchoolClasses((prev) => prev.filter((c) => c.id !== cls.id));
+  }, []);
+
+  const handleChangeClassWalas = useCallback(
+    async (className: string, walasUserId: string, customWalasName?: string) => {
+      const existing = schoolClasses.find((c) => c.name === className);
+      const selectedStaff = walasUserId
+        ? usersRef.current.find((u) => u.id === walasUserId)
+        : undefined;
+      const nowIso = new Date().toISOString();
+      const clsDoc: SchoolClass = {
+        id:
+          existing?.id ||
+          sanitizeDocId(className.toLowerCase().replace(/[^a-z0-9]+/g, '-'), 'cls'),
+        name: className,
+        level: existing?.level,
+        academicYear: existing?.academicYear || '2025/2026',
+        walasUserId: selectedStaff ? selectedStaff.id : undefined,
+        walasName: selectedStaff ? selectedStaff.name : customWalasName?.trim() || undefined,
+        notes: existing?.notes,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      setSchoolClasses((prev) => {
+        const exists = prev.some((c) => c.id === clsDoc.id);
+        const next = exists ? prev.map((c) => (c.id === clsDoc.id ? clsDoc : c)) : [...prev, clsDoc];
+        return next.sort((a, b) => a.name.localeCompare(b.name));
+      });
+      await syncWalasForClass(className, selectedStaff?.id);
+    },
+    [schoolClasses, syncWalasForClass]
+  );
+
+  const handleGraduateStudents = useCallback(
+    async (studentIds: string[], graduationYear: string, graduationNote: string) => {
+      if (studentIds.length === 0) return;
+      const idSet = new Set(studentIds);
+      setStudents((prev) =>
+        prev.map((s) =>
+          idSet.has(s.id)
+            ? {
+                ...s,
+                status: 'lulus',
+                graduationYear,
+                graduationNote,
+              }
+            : s
+        )
+      );
+    },
+    []
+  );
+
+  const handlePromoteStudentsToClass = useCallback(
+    async (payload: {
+      studentIds: string[];
+      sourceClassName: string;
+      targetClassName: string;
+      targetLevel?: string;
+      targetAcademicYear?: string;
+    }) => {
+      const cleanTarget = payload.targetClassName.trim();
+      if (!cleanTarget || payload.studentIds.length === 0) return;
+
+      const existingTargetClass = schoolClasses.find((c) => c.name === cleanTarget);
+      if (!existingTargetClass) {
+        const nowIso = new Date().toISOString();
+        const newClassDoc: SchoolClass = {
+          id: sanitizeDocId(cleanTarget.toLowerCase().replace(/[^a-z0-9]+/g, '-'), 'cls'),
+          name: cleanTarget,
+          level: payload.targetLevel,
+          academicYear: payload.targetAcademicYear || '2025/2026',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        setSchoolClasses((prev) =>
+          [...prev, newClassDoc].sort((a, b) => a.name.localeCompare(b.name))
+        );
+      }
+
+      const idSet = new Set(payload.studentIds);
+      setStudents((prev) =>
+        prev.map((s) => (idSet.has(s.id) ? { ...s, classId: cleanTarget } : s))
+      );
+    },
+    [schoolClasses]
+  );
+
+  // Teacher & Portal Handlers
+  const handleAddTeacher = useCallback(
+    async (data: Omit<Teacher, 'id' | 'qrCodeData' | 'createdDate'>) => {
+      const cleanBadge = data.badgeNumber.trim();
+      const newTeacher: Teacher = {
+        ...data,
+        badgeNumber: cleanBadge,
+        id: sanitizeDocId(`${cleanBadge}-${Date.now()}`, 'tch'),
+        qrCodeData: cleanBadge,
+        createdDate: getLocalDateStr(),
+      };
+      setTeachers((prev) => [newTeacher, ...prev]);
+    },
+    []
+  );
+
+  const handleUpdateTeacher = useCallback(async (id: string, data: Partial<Teacher>) => {
+    const existing = teachersRef.current.find((t) => t.id === id);
+    if (!existing) return;
+    const updated: Teacher = {
+      ...existing,
+      ...data,
+      ...(data.badgeNumber !== undefined
+        ? {
+            badgeNumber: data.badgeNumber.trim(),
+            qrCodeData: data.badgeNumber.trim(),
+          }
+        : {}),
+    };
+    setTeachers((prev) => prev.map((t) => (t.id === id ? updated : t)));
+  }, []);
+
+  const handleBulkUpdateTeachers = useCallback(
+    async (
+      ids: string[],
+      updates: Partial<Teacher>,
+      subjectMode: 'add' | 'replace' = 'add'
+    ) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      setTeachers((prev) =>
+        prev.map((t) => {
+          if (!idSet.has(t.id)) return t;
+          let nextSubjects = t.subjects || [];
+          if (updates.subjects && updates.subjects.length > 0) {
+            if (subjectMode === 'replace') {
+              nextSubjects = updates.subjects;
+            } else {
+              const seen = new Set(nextSubjects.map((s) => s.toLowerCase()));
+              nextSubjects = [
+                ...nextSubjects,
+                ...updates.subjects.filter((s) => !seen.has(s.toLowerCase())),
+              ];
+            }
+          }
+          return {
+            ...t,
+            ...updates,
+            ...(updates.subjects ? { subjects: nextSubjects } : {}),
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const handleDeleteTeacher = useCallback(async (id: string) => {
+    setTeachers((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const handleDeleteTeachersBulk = useCallback(async (ids: string[]) => {
+    const idSet = new Set(ids);
+    setTeachers((prev) => prev.filter((t) => !idSet.has(t.id)));
+  }, []);
+
+  const handleBulkImportTeachers = useCallback(
+    async (
+      imported: Omit<Teacher, 'id' | 'qrCodeData' | 'createdDate'>[],
+      fileName = 'upload_guru.xlsx'
+    ) => {
+      if (!currentUser || imported.length === 0) return;
+      const today = getLocalDateStr();
+      const batchId = sanitizeDocId(`${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'upl-tch');
+      const existingByBadge = new Map(teachers.map((t) => [t.badgeNumber.trim().toLowerCase(), t]));
+
+      const upserted: Teacher[] = imported.map((data) => {
+        const cleanBadge = data.badgeNumber.trim();
+        const existing = existingByBadge.get(cleanBadge.toLowerCase());
+        const id = existing ? existing.id : sanitizeDocId(cleanBadge, 'tch');
+        return {
+          ...data,
+          badgeNumber: cleanBadge,
+          id,
+          qrCodeData: cleanBadge,
+          createdDate: existing?.createdDate || today,
+        };
+      });
+
+      const upsertMap = new Map(upserted.map((t) => [t.id, t]));
+      setTeachers((prev) => [...upserted, ...prev.filter((t) => !upsertMap.has(t.id))]);
+
+      const batchLog: SharedUploadBatch = {
+        id: batchId,
+        title: `Upload Master Guru (${upserted.length} guru)`,
+        fileName,
+        dataType: 'document',
+        recordCount: upserted.length,
+        targetIds: upserted.map((t) => t.id).slice(0, 950),
+        uploadedBy: currentUser.username,
+        uploadedByName: currentUser.name,
+        uploadedAt: new Date().toISOString(),
+        notes: `Sinkronisasi massal ${upserted.length} data guru ke Database Google Sheets.`,
+      };
+      setUploads((prev) => [batchLog, ...prev]);
+    },
+    [currentUser, teachers]
+  );
+
+  const handleSaveTeacherAccount = useCallback(async (account: TeacherAccountRecord) => {
+    setTeacherAccounts((prev) => ({
+      ...prev,
+      [account.teacherId]: account,
+    }));
+  }, []);
+
+  const handleSaveTeacherPortalConfig = useCallback(async (config: TeacherPortalConfig) => {
+    setTeacherPortalConfig(config);
+  }, []);
+
+  const handleTeacherChangePassword = useCallback(
+    async (teacherId: string, newPasswordHash: string) => {
+      const existing = teacherAccountsRef.current[teacherId] || {
+        id: teacherId,
+        teacherId,
+        isCustomPassword: false,
+      };
+      await handleSaveTeacherAccount({
+        ...existing,
+        id: teacherId,
+        teacherId,
+        isCustomPassword: true,
+        passwordHash: newPasswordHash,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [handleSaveTeacherAccount]
+  );
+
+  const handleTeacherUpdateOwnProfile = useCallback(
+    async (teacherId: string, updates: Partial<Teacher>) => {
+      const allowedSet = new Set<TeacherEditableField>(teacherPortalConfig.editableFields || []);
+      const safeUpdates: Partial<Teacher> = {};
+      if (allowedSet.has('name') && updates.name !== undefined) safeUpdates.name = updates.name;
+      if (allowedSet.has('nip') && updates.nip !== undefined) safeUpdates.nip = updates.nip;
+      if (allowedSet.has('gender') && updates.gender !== undefined) safeUpdates.gender = updates.gender;
+      if (allowedSet.has('subjects') && updates.subjects !== undefined) {
+        safeUpdates.subjects = updates.subjects;
+      }
+      if (allowedSet.has('position') && updates.position !== undefined) {
+        safeUpdates.position = updates.position;
+      }
+      if (allowedSet.has('phone') && updates.phone !== undefined) safeUpdates.phone = updates.phone;
+      if (allowedSet.has('email') && updates.email !== undefined) safeUpdates.email = updates.email;
+      if (allowedSet.has('address') && updates.address !== undefined) {
+        safeUpdates.address = updates.address;
+      }
+      if (allowedSet.has('photoUrl') && updates.photoUrl !== undefined) {
+        safeUpdates.photoUrl = updates.photoUrl;
+      }
+      if (Object.keys(safeUpdates).length === 0) return;
+      await handleUpdateTeacher(teacherId, safeUpdates);
+    },
+    [teacherPortalConfig.editableFields, handleUpdateTeacher]
+  );
+
+  const handleRequestTeacherAdminAccess = useCallback(
+    async (teacherId: string) => {
+      await handleUpdateTeacher(teacherId, {
+        isAdmin: false,
+        adminApprovalStatus: 'pending',
+      });
+    },
+    [handleUpdateTeacher]
+  );
+
+  const handleApproveTeacherAdmin = useCallback(
+    async (teacherId: string, approve: boolean) => {
+      await handleUpdateTeacher(teacherId, {
+        isAdmin: approve,
+        adminApprovalStatus: approve ? 'approved' : 'rejected',
+      });
+    },
+    [handleUpdateTeacher]
+  );
+
+  const handleSaveMenuOrder = useCallback(async (nextOrder: string[]) => {
+    const actor = currentUserRef.current;
+    if (!actor || actor.role !== 'super_admin') return;
+    const merged = mergeWithDefaultMenuOrder(nextOrder);
+    const nextConfig: MenuOrderConfig = {
+      menuOrder: merged,
+      updatedAt: new Date().toISOString(),
+      updatedBy: actor.name,
+    };
+    setMenuOrderConfig(nextConfig);
+    try {
+      window.localStorage?.setItem('alittihad_menu_order_v1', JSON.stringify(nextConfig));
+    } catch {
+      // ignore storage error
+    }
+  }, []);
+
+  const handleStudentChangePassword = useCallback(
+    async (studentId: string, newPasswordHash: string) => {
+      const existing = studentAccountsRef.current[studentId] || {
+        id: studentId,
+        studentId,
+        isCustomPassword: false,
+      };
+      const updatedAcc: StudentAccountRecord = {
+        ...existing,
+        id: studentId,
+        studentId,
+        isCustomPassword: true,
+        passwordHash: newPasswordHash,
+        updatedAt: new Date().toISOString(),
+      };
+      await handleSaveStudentAccount(updatedAcc);
+    },
+    [handleSaveStudentAccount]
+  );
+
+  const handleRegisterStudentAccount = useCallback(
+    async (payload: {
+      existingStudent?: Student;
+      newStudentData?: Omit<Student, 'id' | 'qrCodeData' | 'createdDate'>;
+      passwordHash: string;
+    }): Promise<Student | void> => {
+      const nowIso = new Date().toISOString();
+      if (payload.existingStudent) {
+        const stu = payload.existingStudent;
+        const existingAcc = studentAccountsRef.current[stu.id];
+        await handleSaveStudentAccount({
+          ...(existingAcc || { id: stu.id, studentId: stu.id }),
+          id: stu.id,
+          studentId: stu.id,
+          isCustomPassword: true,
+          passwordHash: payload.passwordHash,
+          updatedAt: nowIso,
+        });
+        return stu;
+      }
+
+      if (payload.newStudentData) {
+        const d = payload.newStudentData;
+        const cleanNis = d.nis.trim();
+        const newStudent: Student = {
+          ...d,
+          nis: cleanNis,
+          id: sanitizeDocId(cleanNis, 'std'),
+          qrCodeData: cleanNis,
+          createdDate: getLocalDateStr(),
+        };
+        setStudents((prev) => {
+          const exists = prev.some((s) => s.id === newStudent.id);
+          return exists
+            ? prev.map((s) => (s.id === newStudent.id ? newStudent : s))
+            : [newStudent, ...prev];
+        });
+        await handleSaveStudentAccount({
+          id: newStudent.id,
+          studentId: newStudent.id,
+          isCustomPassword: true,
+          passwordHash: payload.passwordHash,
+          updatedAt: nowIso,
+        });
+        return newStudent;
+      }
+    },
+    [handleSaveStudentAccount]
+  );
+
+  const handleStudentUpdateOwnProfile = useCallback(
+    async (studentId: string, updates: Partial<Student>) => {
+      const allowedSet = new Set<StudentEditableField>(studentPortalConfig.editableFields || []);
+      const safeUpdates: Partial<Student> = {};
+      if (allowedSet.has('name') && updates.name !== undefined) {
+        const trimmedName = updates.name.trim();
+        if (!trimmedName) throw new Error('Nama lengkap tidak boleh kosong.');
+        safeUpdates.name = trimmedName;
+      }
+      if (allowedSet.has('nis') && updates.nis !== undefined) {
+        const trimmedNis = updates.nis.trim();
+        if (!trimmedNis) throw new Error('NIS tidak boleh kosong.');
+        const duplicate = studentsRef.current.some(
+          (s) => s.id !== studentId && s.nis.trim().toLowerCase() === trimmedNis.toLowerCase()
+        );
+        if (duplicate) {
+          throw new Error('NIS tersebut sudah digunakan oleh siswa lain.');
+        }
+        safeUpdates.nis = trimmedNis;
+      }
+      if (allowedSet.has('classId') && updates.classId !== undefined) {
+        const trimmedClass = updates.classId.trim();
+        if (!trimmedClass) throw new Error('Kelas tidak boleh kosong.');
+        safeUpdates.classId = trimmedClass;
+      }
+      if (allowedSet.has('nisn') && updates.nisn !== undefined) safeUpdates.nisn = updates.nisn;
+      if (allowedSet.has('gender') && updates.gender !== undefined) safeUpdates.gender = updates.gender;
+      if (allowedSet.has('parentName') && updates.parentName !== undefined) {
+        safeUpdates.parentName = updates.parentName;
+      }
+      if (allowedSet.has('parentPhone') && updates.parentPhone !== undefined) {
+        safeUpdates.parentPhone = updates.parentPhone;
+      }
+      if (allowedSet.has('address') && updates.address !== undefined) {
+        safeUpdates.address = updates.address;
+      }
+      if (allowedSet.has('photoUrl') && updates.photoUrl !== undefined) {
+        safeUpdates.photoUrl = updates.photoUrl;
+      }
+      if (Object.keys(safeUpdates).length === 0) return;
+      handleUpdateStudent(studentId, safeUpdates);
+      if (safeUpdates.name || safeUpdates.nis || safeUpdates.classId) {
+        setCurrentUser((prev) =>
+          prev && prev.role === 'siswa' && prev.studentId === studentId
+            ? {
+                ...prev,
+                name: safeUpdates.name || prev.name,
+                username: safeUpdates.nis || prev.username,
+                assignedClassId: safeUpdates.classId || prev.assignedClassId,
+              }
+            : prev
+        );
+      }
+    },
+    [studentPortalConfig.editableFields, handleUpdateStudent]
+  );
+
+  // Category Handlers
+  const handleAddCategory = useCallback((cat: Omit<AttendanceCategory, 'id'>) => {
+    const newCat: AttendanceCategory = {
+      ...cat,
+      id: sanitizeDocId(`${cat.code}-${Date.now()}`, 'cat'),
+    };
+    setCategories((prev) => [...prev, newCat]);
+  }, []);
+
+  const handleUpdateCategory = useCallback((id: string, data: Partial<AttendanceCategory>) => {
+    setCategories((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, ...data } : c))
+    );
+  }, []);
+
+  const handleDeleteCategory = useCallback((id: string) => {
+    setCategories((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
+  // Letterhead Handler
+  const handleUpdateLetterhead = useCallback((newConfig: LetterheadConfig) => {
+    setLetterhead(newConfig);
+  }, []);
+
+  // Online Exam Handlers
+  const examsRef = useRef<ExamConfig[]>(exams);
+  examsRef.current = exams;
+  const examSubjectsRef = useRef<ExamSubject[]>(examSubjects);
+  examSubjectsRef.current = examSubjects;
+  const examQuestionsRef = useRef<ExamQuestion[]>(examQuestions);
+  examQuestionsRef.current = examQuestions;
+  const schoolClassesRef = useRef<SchoolClass[]>(schoolClasses);
+  schoolClassesRef.current = schoolClasses;
+
+  const handleSaveExamSubject = useCallback(async (subject: ExamSubject) => {
+    const actor = currentUserRef.current;
+    const isAuthorized =
+      actor?.role === 'super_admin' ||
+      (actor?.isAdmin === true &&
+        actor?.approvalStatus !== 'pending' &&
+        actor?.approvalStatus !== 'rejected');
+    if (!isAuthorized) return;
+    setExamSubjects((prev) => {
+      const exists = prev.some((s) => s.id === subject.id);
+      return exists ? prev.map((s) => (s.id === subject.id ? subject : s)) : [subject, ...prev];
+    });
+  }, []);
+
+  const handleDeleteExamSubject = useCallback(async (subjectId: string) => {
+    const actor = currentUserRef.current;
+    const isAuthorized =
+      actor?.role === 'super_admin' ||
+      (actor?.isAdmin === true &&
+        actor?.approvalStatus !== 'pending' &&
+        actor?.approvalStatus !== 'rejected');
+    if (!isAuthorized) return;
+    setExamSubjects((prev) => prev.filter((s) => s.id !== subjectId));
+  }, []);
+
+  const syncQuestionsIntoExams = useCallback(
+    async (
+      qs: ExamQuestion[],
+      options?: {
+        explicitExamIds?: string[];
+        skipAutoSync?: boolean;
+        reconcileMismatchIds?: string[];
+      }
+    ) => {
+      if (options?.skipAutoSync) return;
+
+      const actor = currentUserRef.current;
+      const isActorApprovedAdmin =
+        actor?.role === 'super_admin' ||
+        (actor?.isAdmin === true &&
+          actor?.approvalStatus !== 'pending' &&
+          actor?.approvalStatus !== 'rejected') ||
+        (Boolean(actor) &&
+          !actor?.teacherId &&
+          actor?.role !== 'siswa' &&
+          actor?.approvalStatus !== 'pending' &&
+          actor?.approvalStatus !== 'rejected');
+      const actorTeacher = actor?.teacherId
+        ? teachersRef.current.find((t) => t.id === actor.teacherId) || null
+        : null;
+      const actorAssignedSubjects = actor
+        ? resolveTeacherAssignedSubjects(
+            actorTeacher,
+            teachersRef.current,
+            examSubjectsRef.current,
+            actor.role === 'super_admin'
+          )
+        : [];
+      const assignedSubjectSet = new Set([
+        ...examSubjectsRef.current
+          .filter((sub) => actor && sub.teacherUserIds.includes(actor.id))
+          .map((sub) => (sub.name || '').trim().toLowerCase()),
+        ...actorAssignedSubjects.map((name) => (name || '').trim().toLowerCase()),
+      ]);
+      const allClassesList = Array.from(
+        new Set([
+          ...schoolClassesRef.current.map((c) => c.name),
+          ...studentsRef.current.map((s) => s.classId),
+          ...usersRef.current.map((u) => u.assignedClassId).filter((x): x is string => Boolean(x)),
+        ])
+      )
+        .filter(Boolean)
+        .sort();
+      const explicitSet =
+        options?.explicitExamIds !== undefined ? new Set(options.explicitExamIds) : null;
+      const reconcileSet = new Set(options?.reconcileMismatchIds || []);
+      const qById = new Map(qs.map((q) => [q.id, q]));
+      const nowIso = new Date().toISOString();
+      const updatedExams: ExamConfig[] = [];
+
+      for (const existing of examsRef.current) {
+        const isAutoRemedial =
+          existing.examCategory === 'remedial' &&
+          existing.status !== 'selesai' &&
+          existing.autoSyncSubjectQuestions !== false;
+
+        if (explicitSet) {
+          if (!explicitSet.has(existing.id) && !isAutoRemedial) continue;
+        } else {
+          if (existing.status === 'selesai') continue;
+          if (existing.examCategory === 'remedial' && existing.autoSyncSubjectQuestions === false) {
+            continue;
+          }
+        }
+
+        const normExamSubj = (existing.subject || '').trim().toLowerCase();
+        const isAuthorized =
+          isActorApprovedAdmin || assignedSubjectSet.has(normExamSubj);
+        if (!isAuthorized) continue;
+
+        const matchedSubObj = examSubjectsRef.current.find(
+          (sub) => (sub.name || '').trim().toLowerCase() === normExamSubj
+        );
+
+        let nextQuestionIds = [...(existing.questionIds || [])];
+        let changed = false;
+
+        // Remove edited questions if their updated subject, category, or class no longer matches this exam
+        if (reconcileSet.size > 0) {
+          const filtered = nextQuestionIds.filter((qid) => {
+            if (!reconcileSet.has(qid)) return true;
+            const editedQ = qById.get(qid);
+            if (!editedQ) return true;
+            return doesQuestionMatchExamTarget(
+              editedQ,
+              existing,
+              matchedSubObj,
+              allClassesList,
+              schoolClassesRef.current
+            );
+          });
+          if (filtered.length !== nextQuestionIds.length) {
+            nextQuestionIds = filtered;
+            changed = true;
+          }
+        }
+
+        const matchingNewIds = qs
+          .filter((q) =>
+            doesQuestionMatchExamTarget(
+              q,
+              existing,
+              matchedSubObj,
+              allClassesList,
+              schoolClassesRef.current
+            )
+          )
+          .map((q) => q.id);
+
+        if (matchingNewIds.length > 0) {
+          const existingSet = new Set(nextQuestionIds);
+          for (const qid of matchingNewIds) {
+            if (!existingSet.has(qid)) {
+              nextQuestionIds.push(qid);
+              existingSet.add(qid);
+              changed = true;
+            }
+          }
+        }
+
+        if (changed) {
+          updatedExams.push({
+            ...existing,
+            questionIds: nextQuestionIds,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      if (updatedExams.length > 0) {
+        const updatedMap = new Map(updatedExams.map((e) => [e.id, e]));
+        setExams((prev) => prev.map((e) => updatedMap.get(e.id) || e));
+      }
+    },
+    []
+  );
+
+  const handleSaveExamQuestion = useCallback(
+    async (q: ExamQuestion) => {
+      const prevQuestion = examQuestionsRef.current.find((item) => item.id === q.id);
+      const isNew = !prevQuestion;
+      const oldSubNorm = (prevQuestion?.subject || '').trim().toLowerCase();
+      const newSubNorm = (q.subject || '').trim().toLowerCase();
+      const subjectChanged = Boolean(prevQuestion && oldSubNorm !== newSubNorm);
+      const categoryChanged = Boolean(
+        prevQuestion &&
+          (prevQuestion.questionCategory === 'remedial') !== (q.questionCategory === 'remedial')
+      );
+      const oldClassesKey = (prevQuestion?.targetClassIds || []).slice().sort().join('|');
+      const newClassesKey = (q.targetClassIds || []).slice().sort().join('|');
+      const classesChanged = Boolean(prevQuestion && oldClassesKey !== newClassesKey);
+
+      setExamQuestions((prev) => {
+        const exists = prev.some((item) => item.id === q.id);
+        return exists ? prev.map((item) => (item.id === q.id ? q : item)) : [q, ...prev];
+      });
+
+      if (isNew || subjectChanged || categoryChanged || classesChanged) {
+        await syncQuestionsIntoExams([q], {
+          reconcileMismatchIds:
+            subjectChanged || categoryChanged || classesChanged ? [q.id] : undefined,
+        });
+      }
+    },
+    [syncQuestionsIntoExams]
+  );
+
+  const handleBatchSaveExamQuestions = useCallback(
+    async (qs: ExamQuestion[], syncExamIds?: string[]) => {
+      if (qs.length === 0) return;
+      const idSet = new Set(qs.map((q) => q.id));
+      setExamQuestions((prev) => [...qs, ...prev.filter((item) => !idSet.has(item.id))]);
+
+      // If syncExamIds is empty array [], user opted out of immediate exam linking; if undefined, auto-sync all matching exams
+      await syncQuestionsIntoExams(
+        qs,
+        syncExamIds !== undefined
+          ? syncExamIds.length === 0
+            ? { skipAutoSync: true }
+            : { explicitExamIds: syncExamIds }
+          : undefined
+      );
+    },
+    [syncQuestionsIntoExams]
+  );
+
+  const handleDeleteExamQuestion = useCallback(async (id: string) => {
+    setExamQuestions((prev) => prev.filter((q) => q.id !== id));
+
+    const nowIso = new Date().toISOString();
+    const affectedExams = examsRef.current.filter((ex) => (ex.questionIds || []).includes(id));
+    if (affectedExams.length > 0) {
+      const updatedExams = affectedExams.map((ex) => ({
+        ...ex,
+        questionIds: ex.questionIds.filter((qid) => qid !== id),
+        updatedAt: nowIso,
+      }));
+      const updatedMap = new Map(updatedExams.map((e) => [e.id, e]));
+      setExams((prev) => prev.map((e) => updatedMap.get(e.id) || e));
+    }
+  }, []);
+
+  const handleSaveExam = useCallback(async (exam: ExamConfig) => {
+    const actor = currentUserRef.current;
+    const existing = examsRef.current.find((e) => e.id === exam.id);
+    const isApprovedAdmin =
+      actor?.role === 'super_admin' ||
+      (actor?.isAdmin === true &&
+        actor?.approvalStatus !== 'pending' &&
+        actor?.approvalStatus !== 'rejected') ||
+      (Boolean(actor) &&
+        !actor?.teacherId &&
+        actor?.role !== 'siswa' &&
+        actor?.approvalStatus !== 'pending' &&
+        actor?.approvalStatus !== 'rejected');
+    const isRemedialExam = exam.examCategory === 'remedial' || existing?.examCategory === 'remedial';
+
+    if (actor?.role !== 'super_admin' && !(isApprovedAdmin && isRemedialExam)) {
+      if (!existing) return;
+      const tokenOnlyPatch: ExamConfig = {
+        ...existing,
+        token: exam.token,
+        requireToken: exam.requireToken,
+        updatedAt: exam.updatedAt || new Date().toISOString(),
+      };
+      setExams((prev) => prev.map((e) => (e.id === existing.id ? tokenOnlyPatch : e)));
+      return;
+    }
+    setExams((prev) => {
+      const exists = prev.some((e) => e.id === exam.id);
+      return exists ? prev.map((e) => (e.id === exam.id ? exam : e)) : [exam, ...prev];
+    });
+  }, []);
+
+  const handleDeleteExam = useCallback(async (examId: string) => {
+    const actor = currentUserRef.current;
+    const existing = examsRef.current.find((e) => e.id === examId);
+    const isApprovedAdmin =
+      actor?.role === 'super_admin' ||
+      (actor?.isAdmin === true &&
+        actor?.approvalStatus !== 'pending' &&
+        actor?.approvalStatus !== 'rejected') ||
+      (Boolean(actor) &&
+        !actor?.teacherId &&
+        actor?.role !== 'siswa' &&
+        actor?.approvalStatus !== 'pending' &&
+        actor?.approvalStatus !== 'rejected');
+    const isRemedialExam = existing?.examCategory === 'remedial';
+    if (actor?.role !== 'super_admin' && !(isApprovedAdmin && isRemedialExam)) return;
+    setExams((prev) => prev.filter((e) => e.id !== examId));
+    setExamAttempts((prev) => prev.filter((a) => a.examId !== examId));
+  }, []);
+
+  const handleSaveExamAttempt = useCallback(async (attempt: ExamAttempt) => {
+    setExamAttempts((prev) => {
+      const exists = prev.some((a) => a.id === attempt.id);
+      return exists ? prev.map((a) => (a.id === attempt.id ? attempt : a)) : [attempt, ...prev];
+    });
+  }, []);
+
+  const handleDeleteExamAttempt = useCallback(async (attemptId: string) => {
+    setExamAttempts((prev) => prev.filter((a) => a.id !== attemptId));
+  }, []);
+
+  // Semester Ranking Handlers
+  const handleSaveSemesterRank = useCallback(async (record: SemesterRankRecord) => {
+    setSemesterRanks((prev) => {
+      const exists = prev.some((r) => r.id === record.id);
+      return exists ? prev.map((r) => (r.id === record.id ? record : r)) : [record, ...prev];
+    });
+  }, []);
+
+  const handleBatchSaveSemesterRanks = useCallback(async (records: SemesterRankRecord[]) => {
+    if (records.length === 0) return;
+    const idSet = new Set(records.map((r) => r.id));
+    setSemesterRanks((prev) => [...records, ...prev.filter((r) => !idSet.has(r.id))]);
+  }, []);
+
+  const handleDeleteSemesterRank = useCallback(async (id: string) => {
+    setSemesterRanks((prev) => prev.filter((r) => r.id !== id));
+  }, []);
+
+  // Remedial & Violation Handlers
+  const handleSaveRemedialRecord = useCallback(async (record: RemedialRecord) => {
+    setRemedialRecords((prev) => {
+      const exists = prev.some((r) => r.id === record.id);
+      return exists ? prev.map((r) => (r.id === record.id ? record : r)) : [record, ...prev];
+    });
+  }, []);
+
+  const handleBatchSaveRemedialRecords = useCallback(async (recordsToSave: RemedialRecord[]) => {
+    if (recordsToSave.length === 0) return;
+    const idSet = new Set(recordsToSave.map((r) => r.id));
+    setRemedialRecords((prev) => [...recordsToSave, ...prev.filter((r) => !idSet.has(r.id))]);
+  }, []);
+
+  const handleDeleteRemedialRecord = useCallback(async (id: string) => {
+    setRemedialRecords((prev) => prev.filter((r) => r.id !== id));
+  }, []);
+
+  const handleDeleteRemedialRecordsBulk = useCallback(async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    setRemedialRecords((prev) => prev.filter((r) => !idSet.has(r.id)));
+  }, []);
+
+  const handleSaveRemedialConfig = useCallback(async (cfg: RemedialConfig) => {
+    setRemedialConfig(cfg);
+  }, []);
+
+  // WhatsApp Handlers
+  const handleSendSingleWhatsApp = useCallback((record: AttendanceRecord) => {
+    const updated: AttendanceRecord = {
+      ...record,
+      notifiedParent: true,
+      parentNotifiedAt: new Date().toLocaleString('id-ID'),
+    };
+    setAttendanceRecords((prev) => prev.map((r) => (r.id === record.id ? updated : r)));
+  }, []);
+
+  const handleSendBatchWhatsApp = useCallback((records: AttendanceRecord[]) => {
+    const ids = new Set(records.map((r) => r.id));
+    const nowStr = new Date().toLocaleString('id-ID');
+
+    setAttendanceRecords((prev) =>
+      prev.map((r) =>
+        ids.has(r.id) ? { ...r, notifiedParent: true, parentNotifiedAt: nowStr } : r
+      )
+    );
+
+    alert(`Berhasil menandai ${records.length} pesan pemberitahuan WhatsApp ke wali siswa.`);
+  }, []);
+
+  // Admin Account Management (Synced to Google Sheets)
+  const handleAddUser = useCallback(async (newUser: User) => {
+    setUsers((prev) => [...prev, newUser]);
+  }, []);
+
+  const handleUpdateUser = useCallback(async (id: string, data: Partial<User>) => {
+    setUsers((prev) =>
+      prev.map((u) => (u.id === id ? { ...u, ...data } : u))
+    );
+    setCurrentUser((prev) => (prev && prev.id === id ? { ...prev, ...data } : prev));
+  }, []);
+
+  const handleDeleteUser = useCallback(async (id: string) => {
+    setUsers((prev) => prev.filter((u) => u.id !== id));
+  }, []);
+
+  const handleResetSystemData = useCallback(async () => {
+    const seeded = StorageService.resetToDefault();
+    setUsers(seeded.users);
+    setCategories(seeded.categories);
+    setStudents(seeded.students);
+    setAttendanceRecords([]);
+    setTeachers([]);
+    setSchoolClasses([]);
+    setUploads([]);
+    setAnnouncements([]);
+    setOrganizations(seeded.organizations);
+    setStudentAccounts({});
+    setStudentPortalConfig({ editableFields: [] });
+    setStudentPersonalAnnouncements({});
+    setExamSubjects([]);
+    setExamQuestions([]);
+    setExams([]);
+    setExamAttempts([]);
+    setSemesterRanks([]);
+    setTeacherAccounts({});
+    setTeacherPortalConfig({ editableFields: [] });
+    setRemedialRecords([]);
+    setRemedialConfig({ defaultPassingGrade: 75, subjectPassingGrades: {} });
+    setPresenceAlerts([]);
+    setMenuOrderConfig({ menuOrder: DEFAULT_SIDEBAR_MENU_ORDER });
+    setLetterhead(seeded.letterhead);
+
+    const cfg = gsheetsConfigRef.current;
+    if (cfg.spreadsheetId) {
+      const freshData: DatabaseBackupPayload['data'] = {
+        students: seeded.students,
+        attendanceRecords: [],
+        categories: seeded.categories,
+        teachers: [],
+        schoolClasses: [],
+        examSubjects: [],
+        examQuestions: [],
+        exams: [],
+        examAttempts: [],
+        remedialRecords: [],
+        remedialConfig: { defaultPassingGrade: 75, subjectPassingGrades: {} },
+        announcements: [],
+        organizations: seeded.organizations,
+        letterhead: seeded.letterhead,
+        semesterRanks: [],
+        studentAccounts: {},
+        teacherAccounts: {},
+        studentPortalConfig: { editableFields: [] },
+        teacherPortalConfig: { editableFields: [] },
+        users: seeded.users,
+        uploads: [],
+        studentPersonalAnnouncements: {},
+        menuOrderConfig: { menuOrder: DEFAULT_SIDEBAR_MENU_ORDER },
+      };
+      if (isValidAppsScriptUrl(cfg.appsScriptUrl)) {
+        await pushTablesViaAppsScript(cfg.appsScriptUrl!, cfg.spreadsheetId, freshData, {
+          schoolName: seeded.letterhead.schoolName,
+          syncedBy: `${currentUserRef.current?.name || 'Admin'} (Reset Awal)`,
+        }).catch(console.warn);
+      }
+    }
+
+    alert('Database lokal & Google Sheets berhasil dipulihkan ke data awal SMA IT AL ITTIHAD (29 santri XII 1, presensi bersih).');
+  }, []);
+
+  const handleRestoreBackupPayload = useCallback(
+    async (payload: DatabaseBackupPayload, options?: { skipRemotePush?: boolean }) => {
+      applyDatabasePayload(payload);
+      if (options?.skipRemotePush) return;
+      const cfg = gsheetsConfigRef.current;
+      if (!cfg.spreadsheetId || !isValidAppsScriptUrl(cfg.appsScriptUrl)) return;
+      const mergedData: DatabaseBackupPayload['data'] = {
+        ...backupDataRef.current,
+        ...payload.data,
+      };
+      const pushRes = await pushTablesViaAppsScript(
+        cfg.appsScriptUrl!,
+        cfg.spreadsheetId,
+        mergedData,
+        {
+          schoolName: payload.schoolName || schoolNameRef.current || 'SMA IT AL ITTIHAD',
+          syncedBy: `${currentUserRef.current?.name || 'Admin'} (Import Data)`,
+        }
+      );
+      const nextCfg: GoogleSheetsSyncConfig = {
+        ...gsheetsConfigRef.current,
+        lastSheetsDbPushAt: pushRes.syncedAt,
+        lastSheetsDbPushSummary: `${pushRes.totalRows.toLocaleString('id-ID')} baris di ${pushRes.syncedTabs} tab • Import`,
+      };
+      saveGoogleSheetsConfig(nextCfg);
+      setGsheetsConfig(nextCfg);
+      setLastSheetsSyncError(null);
+    },
+    [applyDatabasePayload]
+  );
+
+  const handlePruneWebcamSnapshots = useCallback(async (): Promise<number> => {
+    const count = examAttempts.filter(
+      (a) => a.status === 'selesai' && Boolean(a.lastWebcamSnapshotDataUrl)
+    ).length;
+    if (count > 0) {
+      setExamAttempts((prev) =>
+        prev.map((a) => {
+          if (a.status === 'selesai' && a.lastWebcamSnapshotDataUrl) {
+            const cleaned = { ...a };
+            delete cleaned.lastWebcamSnapshotDataUrl;
+            return cleaned;
+          }
+          return a;
+        })
+      );
+    }
+    return count;
+  }, [examAttempts]);
+
+  const handleRefreshPermanentData = useCallback(async () => {
+    await pullFromGoogleSheets();
+  }, [pullFromGoogleSheets]);
+
+  const handleLogout = useCallback(() => {
+    if (currentUser?.id) {
+      const nowIso = new Date().toISOString();
+      if (currentUser.role === 'siswa' && currentUser.studentId) {
+        const studentId = currentUser.studentId;
+        const existingStuAcc = studentAccountsRef.current[studentId];
+        const updatedStuSessions: Record<string, UserSessionInfo> = {
+          ...(existingStuAcc?.activeSessions || {}),
+          [sessionIdRef.current]: {
+            sessionId: sessionIdRef.current,
+            deviceLabel: deviceLabelRef.current,
+            isActive: false,
+            isSplitScreen: false,
+            lastSeenAt: nowIso,
+          },
+        };
+        const hasOtherActive = Object.values(updatedStuSessions).some((s) => s?.isActive);
+        setStudentAccounts((prev) => {
+          const prevAcc = prev[studentId] || {
+            id: studentId,
+            studentId,
+            isCustomPassword: false,
+          };
+          return {
+            ...prev,
+            [studentId]: {
+              ...prevAcc,
+              isOnline: hasOtherActive,
+              lastSeenAt: nowIso,
+              activeSessions: updatedStuSessions,
+            },
+          };
+        });
+      } else if (currentUser.teacherId) {
+        const teacherId = currentUser.teacherId;
+        const existingTAcc = teacherAccountsRef.current[teacherId];
+        const updatedTchSessions: Record<string, UserSessionInfo> = {
+          ...(existingTAcc?.activeSessions || {}),
+          [sessionIdRef.current]: {
+            sessionId: sessionIdRef.current,
+            deviceLabel: deviceLabelRef.current,
+            isActive: false,
+            isSplitScreen: false,
+            lastSeenAt: nowIso,
+          },
+        };
+        const hasOtherActive = Object.values(updatedTchSessions).some((s) => s?.isActive);
+        setTeacherAccounts((prev) => {
+          const prevAcc = prev[teacherId] || {
+            id: teacherId,
+            teacherId,
+            isCustomPassword: false,
+          };
+          return {
+            ...prev,
+            [teacherId]: {
+              ...prevAcc,
+              isOnline: hasOtherActive,
+              lastSeenAt: nowIso,
+              activeSessions: updatedTchSessions,
+            },
+          };
+        });
+      } else {
+        const existingSessions = currentUser.activeSessions || {};
+        const updatedSessions: Record<string, UserSessionInfo> = {
+          ...existingSessions,
+          [sessionIdRef.current]: {
+            sessionId: sessionIdRef.current,
+            deviceLabel: deviceLabelRef.current,
+            isActive: false,
+            isSplitScreen: false,
+            lastSeenAt: nowIso,
+          },
+        };
+        const summary = getUserPresenceSummary(
+          { ...currentUser, activeSessions: updatedSessions },
+          currentUser.id,
+          Date.now(),
+          false
+        );
+
+        setUsers((prev) =>
+          prev.map((u) =>
+            u.id === currentUser.id
+              ? {
+                  ...u,
+                  isOnline: summary.isOnline,
+                  isSplitScreen: summary.isSplitScreen,
+                  lastSeenAt: nowIso,
+                  activeSessions: updatedSessions,
+                }
+              : u
+          )
+        );
+        emitPresenceAlert(
+          currentUser,
+          'logout',
+          `${currentUser.name} keluar (Logout) dari sesi portal.`,
+          { force: true }
+        );
+      }
+    }
+    setCurrentUser(null);
+    setCurrentTab('dashboard');
+  }, [currentUser, emitPresenceAlert]);
+
+  const handleMarkAlertsRead = useCallback(() => {
+    setPresenceAlerts((prev) => prev.map((a) => ({ ...a, isRead: true })));
+  }, []);
+
+  const handleClearAlerts = useCallback(() => {
+    setPresenceAlerts([]);
+  }, []);
+
+  const isSuperAdmin = currentUser?.role === 'super_admin';
+  const currentStudent =
+    currentUser?.role === 'siswa' && currentUser.studentId
+      ? students.find((s) => s.id === currentUser.studentId) || null
+      : null;
+  const currentStudentAccount =
+    currentUser?.role === 'siswa' && currentUser.studentId
+      ? studentAccounts[currentUser.studentId]
+      : undefined;
+  const currentTeacher =
+    currentUser?.teacherId
+      ? teachers.find((t) => t.id === currentUser.teacherId) || null
+      : null;
+  const currentTeacherAccount =
+    currentUser?.teacherId
+      ? teacherAccounts[currentUser.teacherId]
+      : undefined;
+  const currentProfilePhotoUrl =
+    currentUser?.role === 'siswa'
+      ? currentStudent?.photoUrl
+      : currentUser?.teacherId
+      ? currentTeacher?.photoUrl
+      : currentUser?.avatar;
+  const allowedMenus = getUserAllowedMenus(
+    currentUser,
+    studentPortalConfig,
+    currentStudentAccount,
+    teacherPortalConfig,
+    currentTeacherAccount
+  );
+  const canAccessTab = (tab: string): boolean => {
+    if (isSuperAdmin) {
+      return tab !== 'dashboard_siswa' && tab !== 'dashboard_guru' && tab !== 'profil_siswa';
+    }
+    if (tab === 'ujian_rekap') {
+      return allowedMenus.has('ujian_pantau');
+    }
+    return allowedMenus.has(tab);
+  };
+  const fallbackTab =
+    currentUser?.role === 'siswa'
+      ? Array.from(allowedMenus)[0] || ''
+      : currentUser?.teacherId
+      ? allowedMenus.has('dashboard_guru')
+        ? 'dashboard_guru'
+        : Array.from(allowedMenus)[0] || ''
+      : currentUser?.role === 'walas' && allowedMenus.has('walas')
+      ? 'walas'
+      : Array.from(allowedMenus)[0] || '';
+  const effectiveTab =
+    currentUser && !canAccessTab(currentTab) ? fallbackTab : currentTab;
+  effectiveTabRef.current = effectiveTab;
+
+  const assignedTeacherSubjects = useMemo(
+    () =>
+      resolveTeacherAssignedSubjects(
+        currentTeacher,
+        teachers,
+        examSubjects,
+        isSuperAdmin
+      ),
+    [currentTeacher, teachers, examSubjects, isSuperAdmin]
+  );
+
+  const assignedSubjectCategories = useMemo(
+    () => buildSubjectAttendanceCategories(assignedTeacherSubjects),
+    [assignedTeacherSubjects]
+  );
+
+  // Broadcast active portal tab & log tab transitions in real time
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    const prevTab = lastRecordedTabRef.current;
+    if (prevTab === effectiveTab) return;
+
+    const toLabel = getTabDisplayLabel(effectiveTab);
+    if (prevTab) {
+      const fromLabel = getTabDisplayLabel(prevTab);
+      emitPresenceAlert(
+        currentUser,
+        'pindah_tab',
+        `${currentUser.name} berpindah tab ke "${toLabel}" (dari "${fromLabel}").`,
+        { fromTab: fromLabel, toTab: toLabel, force: true }
+      );
+    }
+    lastRecordedTabRef.current = effectiveTab;
+    if (effectiveTab !== 'ujian' && effectiveTab !== 'ujian_remedial') {
+      studentPageDetailRef.current = '';
+    }
+
+    const nowIso = new Date().toISOString();
+    const splitRes = detectSplitScreen();
+    const isVisible =
+      typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+    const studentDetail =
+      currentUser.role === 'siswa' && studentMonitoringEnabledRef.current
+        ? studentPageDetailRef.current || toLabel
+        : undefined;
+    const sessionObj: UserSessionInfo = {
+      sessionId: sessionIdRef.current,
+      deviceLabel: deviceLabelRef.current,
+      isActive: isVisible,
+      isSplitScreen: isVisible ? splitRes.isSplit : false,
+      currentTab:
+        currentUser.role === 'siswa' && !studentMonitoringEnabledRef.current
+          ? undefined
+          : effectiveTab,
+      currentTabLabel:
+        currentUser.role === 'siswa' && !studentMonitoringEnabledRef.current
+          ? undefined
+          : toLabel,
+      currentPageDetail: studentDetail,
+      lastSeenAt: nowIso,
+      screenInfo: splitRes.screenInfo,
+    };
+
+    if (currentUser.role === 'siswa' && currentUser.studentId) {
+      const studentId = currentUser.studentId;
+      const monitorEnabled = studentMonitoringEnabledRef.current;
+      setStudentAccounts((prev) => {
+        const prevAcc = prev[studentId] || {
+          id: studentId,
+          studentId,
+          isCustomPassword: false,
+        };
+        return {
+          ...prev,
+          [studentId]: {
+            ...prevAcc,
+            isOnline: isVisible,
+            isSplitScreen: monitorEnabled ? sessionObj.isSplitScreen : prevAcc.isSplitScreen,
+            currentTab: monitorEnabled ? effectiveTab : prevAcc.currentTab,
+            currentTabLabel: monitorEnabled ? toLabel : prevAcc.currentTabLabel,
+            currentPageDetail: monitorEnabled ? studentDetail : prevAcc.currentPageDetail,
+            lastSeenAt: nowIso,
+            activeSessionId: sessionIdRef.current,
+            activeSessions: {
+              ...(prevAcc.activeSessions || {}),
+              [sessionIdRef.current]: sessionObj,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    if (currentUser.teacherId) {
+      const teacherId = currentUser.teacherId;
+      setTeacherAccounts((prev) => {
+        const prevAcc = prev[teacherId] || {
+          id: teacherId,
+          teacherId,
+          isCustomPassword: false,
+        };
+        return {
+          ...prev,
+          [teacherId]: {
+            ...prevAcc,
+            isOnline: isVisible,
+            isSplitScreen: sessionObj.isSplitScreen,
+            currentTab: effectiveTab,
+            currentTabLabel: toLabel,
+            lastSeenAt: nowIso,
+            activeSessionId: sessionIdRef.current,
+            activeSessions: {
+              ...(prevAcc.activeSessions || {}),
+              [sessionIdRef.current]: sessionObj,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    setUsers((prev) =>
+      prev.map((u) =>
+        u.id === currentUser.id
+          ? {
+              ...u,
+              currentTab: effectiveTab,
+              currentTabLabel: toLabel,
+              activeSessions: {
+                ...(u.activeSessions || {}),
+                [sessionIdRef.current]: sessionObj,
+              },
+            }
+          : u
+      )
+    );
+  }, [currentUser?.id, effectiveTab, emitPresenceAlert]);
+
+  const handleStudentExamActivity = useCallback((detail: string) => {
+    const userObj = currentUserRef.current;
+    if (!userObj || userObj.role !== 'siswa' || !userObj.studentId) return;
+    if (!studentMonitoringEnabledRef.current) return;
+    const activeTabId = effectiveTabRef.current;
+    if (activeTabId !== 'ujian' && activeTabId !== 'ujian_remedial') return;
+    if (studentPageDetailRef.current === detail) return;
+    studentPageDetailRef.current = detail;
+
+    const now = Date.now();
+    if (now - lastStudentDetailSyncAtRef.current < 800 && detail.includes('(Soal No.')) {
+      return;
+    }
+    lastStudentDetailSyncAtRef.current = now;
+
+    const studentId = userObj.studentId;
+    const nowIso = new Date(now).toISOString();
+    const splitRes = detectSplitScreen();
+    const isVisible =
+      typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+    const sessionObj: UserSessionInfo = {
+      sessionId: sessionIdRef.current,
+      deviceLabel: deviceLabelRef.current,
+      isActive: isVisible,
+      isSplitScreen: isVisible ? splitRes.isSplit : false,
+      currentTab: activeTabId,
+      currentTabLabel: getTabDisplayLabel(activeTabId),
+      currentPageDetail: detail,
+      lastSeenAt: nowIso,
+      screenInfo: splitRes.screenInfo,
+    };
+
+    setStudentAccounts((prev) => {
+      const prevAcc = prev[studentId] || {
+        id: studentId,
+        studentId,
+        isCustomPassword: false,
+      };
+      return {
+        ...prev,
+        [studentId]: {
+          ...prevAcc,
+          isOnline: isVisible,
+          currentTab: activeTabId,
+          currentTabLabel: sessionObj.currentTabLabel,
+          currentPageDetail: detail,
+          lastSeenAt: nowIso,
+          activeSessionId: sessionIdRef.current,
+          activeSessions: {
+            ...(prevAcc.activeSessions || {}),
+            [sessionIdRef.current]: sessionObj,
+          },
+        },
+      };
+    });
+  }, []);
+
+  const handleToggleProctorSound = useCallback(() => {
+    setProctorSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage?.setItem('alittihad_proctor_sound', String(next));
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleAdminNotifications = useCallback(() => {
+    const next = !(studentPortalConfig.adminNotificationsEnabled !== false);
+    handleSaveStudentPortalConfig({
+      ...studentPortalConfig,
+      adminNotificationsEnabled: next,
+    }).catch(console.warn);
+  }, [studentPortalConfig, handleSaveStudentPortalConfig]);
+
+  const handleToggleActivityRecording = useCallback(() => {
+    const next = !(studentPortalConfig.activityRecordingEnabled !== false);
+    handleSaveStudentPortalConfig({
+      ...studentPortalConfig,
+      activityRecordingEnabled: next,
+    }).catch(console.warn);
+  }, [studentPortalConfig, handleSaveStudentPortalConfig]);
+
+  const handleToggleStudentMonitoring = useCallback(
+    (enabled: boolean) => {
+      handleSaveStudentPortalConfig({
+        ...studentPortalConfig,
+        studentMonitoringEnabled: enabled,
+      }).catch(console.warn);
+    },
+    [studentPortalConfig, handleSaveStudentPortalConfig]
+  );
+
+  const availableClasses = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...schoolClasses.map((c) => c.name),
+          ...students.map((s) => s.classId),
+          ...users
+            .map((u) => u.assignedClassId)
+            .filter((x): x is string => Boolean(x)),
+        ])
+      )
+        .filter(Boolean)
+        .sort(),
+    [schoolClasses, students, users]
+  );
+  const pendingUsersCount =
+    users.filter((u) => u.approvalStatus === 'pending').length +
+    teachers.filter((t) => t.adminApprovalStatus === 'pending').length;
+  const monitoredPresenceAlerts = presenceAlerts.filter(
+    (a) => a.userRole !== 'super_admin' && a.userRole !== 'siswa'
+  );
+  const unreadAlertsCount = adminNotificationsEnabled
+    ? monitoredPresenceAlerts.filter((a) => !a.isRead).length
+    : 0;
+  const livePopupAlert =
+    isSuperAdmin && adminNotificationsEnabled
+      ? monitoredPresenceAlerts.find(
+          (a) =>
+            !a.isRead &&
+            !dismissedAlertIds.has(a.id) &&
+            a.sessionId !== sessionIdRef.current
+        ) ||
+        monitoredPresenceAlerts.find(
+          (a) =>
+            !a.isRead &&
+            !dismissedAlertIds.has(a.id) &&
+            (a.type === 'membagi_layar' ||
+              a.type === 'login_ganda' ||
+              a.type === 'buat_tab_baru' ||
+              a.type === 'keluar_aplikasi' ||
+              a.type === 'keluar_browser')
+        )
+      : undefined;
+
+  // Gentle Web Audio alert tone when a new critical proctoring alert arrives for Super Admin
+  useEffect(() => {
+    if (
+      !isSuperAdmin ||
+      !adminNotificationsEnabled ||
+      !livePopupAlert ||
+      !proctorSoundRef.current
+    ) {
+      return;
+    }
+    if (lastChimedAlertIdRef.current === livePopupAlert.id) return;
+    const isCritical =
+      livePopupAlert.type === 'buat_tab_baru' ||
+      livePopupAlert.type === 'keluar_aplikasi' ||
+      livePopupAlert.type === 'keluar_browser' ||
+      livePopupAlert.type === 'membagi_layar' ||
+      livePopupAlert.type === 'login_ganda';
+    if (!isCritical) return;
+    lastChimedAlertIdRef.current = livePopupAlert.id;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(660, ctx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.06, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.3);
+    } catch {
+      // Ignore Web Audio restrictions prior to gesture
+    }
+  }, [isSuperAdmin, livePopupAlert]);
+
+  // Enforce Admin-Only Authentication Gate before displaying any system data
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen w-full flex flex-col">
+        <div className="flex-1">
+          <LoginModal
+            users={users}
+            students={students}
+            studentAccounts={studentAccounts}
+            teachers={teachers}
+            teacherAccounts={teacherAccounts}
+            availableClasses={availableClasses}
+            isDbSyncing={isDbSyncing}
+            schoolName={letterhead.schoolName}
+            yayasanName={letterhead.yayasanName}
+            motto={letterhead.motto}
+            appsScriptConfigured={isValidAppsScriptUrl(gsheetsConfig.appsScriptUrl)}
+            isSheetsSyncing={isSheetsSyncing}
+            onRegisterUser={handleAddUser}
+            onRegisterStudent={handleRegisterStudentAccount}
+        onLoginSuccess={(loggedAdmin) => {
+          const nowIso = new Date().toISOString();
+          const splitCheck = detectSplitScreen();
+          const freshSession: UserSessionInfo = {
+            sessionId: sessionIdRef.current,
+            deviceLabel: deviceLabelRef.current,
+            isActive: true,
+            isSplitScreen: splitCheck.isSplit,
+            lastSeenAt: nowIso,
+            screenInfo: splitCheck.screenInfo,
+          };
+
+          if (loggedAdmin.role === 'siswa' && loggedAdmin.studentId) {
+            const studentId = loggedAdmin.studentId;
+            const studentTabLabel = getTabDisplayLabel('dashboard_siswa');
+            const studentSession: UserSessionInfo = {
+              ...freshSession,
+              currentTab: studentMonitoringEnabledRef.current ? 'dashboard_siswa' : undefined,
+              currentTabLabel: studentMonitoringEnabledRef.current ? studentTabLabel : undefined,
+              currentPageDetail: studentMonitoringEnabledRef.current
+                ? studentTabLabel
+                : undefined,
+            };
+            const studentUser: User = {
+              ...loggedAdmin,
+              isOnline: true,
+              lastLoginAt: nowIso,
+              lastSeenAt: nowIso,
+              activeSessionId: sessionIdRef.current,
+              activeSessions: { [sessionIdRef.current]: studentSession },
+            };
+            setCurrentUser(studentUser);
+            setCurrentTab('dashboard_siswa');
+            setStudentAccounts((prev) => {
+              const prevAcc = prev[studentId] || {
+                id: studentId,
+                studentId,
+                isCustomPassword: false,
+              };
+              return {
+                ...prev,
+                [studentId]: {
+                  ...prevAcc,
+                  isOnline: true,
+                  ...(studentMonitoringEnabledRef.current
+                    ? {
+                        isSplitScreen: splitCheck.isSplit,
+                        currentTab: 'dashboard_siswa',
+                        currentTabLabel: studentTabLabel,
+                        currentPageDetail: studentTabLabel,
+                      }
+                    : {}),
+                  lastLoginAt: nowIso,
+                  lastSeenAt: nowIso,
+                  activeSessionId: sessionIdRef.current,
+                  activeSessions: {
+                    ...(prevAcc.activeSessions || {}),
+                    [sessionIdRef.current]: studentSession,
+                  },
+                },
+              };
+            });
+            return;
+          }
+
+          if (loggedAdmin.teacherId) {
+            const teacherId = loggedAdmin.teacherId;
+            const teacherTabLabel = getTabDisplayLabel('dashboard_guru');
+            const teacherSession: UserSessionInfo = {
+              ...freshSession,
+              currentTab: 'dashboard_guru',
+              currentTabLabel: teacherTabLabel,
+            };
+            const teacherUser: User = {
+              ...loggedAdmin,
+              isOnline: true,
+              lastLoginAt: nowIso,
+              lastSeenAt: nowIso,
+              activeSessionId: sessionIdRef.current,
+              activeSessions: { [sessionIdRef.current]: teacherSession },
+            };
+            setCurrentUser(teacherUser);
+            setCurrentTab('dashboard_guru');
+            setTeacherAccounts((prev) => {
+              const prevAcc = prev[teacherId] || {
+                id: teacherId,
+                teacherId,
+                isCustomPassword: false,
+              };
+              return {
+                ...prev,
+                [teacherId]: {
+                  ...prevAcc,
+                  isOnline: true,
+                  isSplitScreen: splitCheck.isSplit,
+                  currentTab: 'dashboard_guru',
+                  currentTabLabel: teacherTabLabel,
+                  lastLoginAt: nowIso,
+                  lastSeenAt: nowIso,
+                  activeSessionId: sessionIdRef.current,
+                  activeSessions: {
+                    ...(prevAcc.activeSessions || {}),
+                    [sessionIdRef.current]: teacherSession,
+                  },
+                },
+              };
+            });
+            return;
+          }
+
+          const mergedSessions: Record<string, UserSessionInfo> = {
+            ...(loggedAdmin.activeSessions || {}),
+            [sessionIdRef.current]: freshSession,
+          };
+          const onlineAdmin: User = {
+            ...loggedAdmin,
+            isOnline: true,
+            isSplitScreen: splitCheck.isSplit || loggedAdmin.isSplitScreen,
+            lastLoginAt: nowIso,
+            lastSeenAt: nowIso,
+            activeSessionId: sessionIdRef.current,
+            activeSessions: mergedSessions,
+          };
+          setCurrentUser(onlineAdmin);
+          try {
+            const hasUserActivation =
+              typeof navigator !== 'undefined' &&
+              'userActivation' in navigator &&
+              Boolean((navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation?.isActive);
+            const docEl = document.documentElement as HTMLElement & {
+              webkitRequestFullscreen?: () => Promise<void> | void;
+            };
+            const docAny = document as Document & {
+              webkitFullscreenElement?: Element | null;
+            };
+            if (hasUserActivation && !document.fullscreenElement && !docAny.webkitFullscreenElement) {
+              if (docEl.requestFullscreen) {
+                docEl.requestFullscreen().catch(() => {});
+              } else if (docEl.webkitRequestFullscreen) {
+                Promise.resolve(docEl.webkitRequestFullscreen()).catch(() => {});
+              }
+            }
+          } catch {
+            // Ignore browser/iframe fullscreen restrictions
+          }
+          setUsers((prev) =>
+            prev.some((u) => u.id === onlineAdmin.id)
+              ? prev.map((u) => (u.id === onlineAdmin.id ? onlineAdmin : u))
+              : [...prev, onlineAdmin]
+          );
+          if (onlineAdmin.role === 'walas' && getUserAllowedMenus(onlineAdmin).has('walas')) {
+            setCurrentTab('walas');
+          } else {
+            setCurrentTab('dashboard');
+          }
+
+          const summary = getUserPresenceSummary(onlineAdmin, onlineAdmin.id);
+          if (summary.isMultiLogin) {
+            lastMultiLoginRef.current = true;
+            emitPresenceAlert(
+              onlineAdmin,
+              'login_ganda',
+              `${onlineAdmin.name} login di ${summary.activeSessionCount} tempat sekaligus.`,
+              { activeSessionCount: summary.activeSessionCount, force: true }
+            );
+          }
+          if (splitCheck.isSplit) {
+            lastSplitRef.current = true;
+            emitPresenceAlert(
+              onlineAdmin,
+              'membagi_layar',
+              `${onlineAdmin.name} masuk dalam mode membagi layar (${splitCheck.screenInfo}).`,
+              { screenInfo: splitCheck.screenInfo, force: true }
+            );
+          }
+        }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen w-full bg-slate-100 flex flex-col font-sans">
+      {/* Top Navbar */}
+      <Navbar
+        currentUser={currentUser}
+        isDesktopSidebarOpen={isDesktopSidebarOpen}
+        onToggleDesktopSidebar={() => setIsDesktopSidebarOpen((prev) => !prev)}
+        onToggleSidebarMobile={() => setIsMobileSidebarOpen((prev) => !prev)}
+        onOpenScanner={() => setCurrentTab('scanner')}
+        onOpenExamSettings={() => setCurrentTab('pengaturan_ujian')}
+        onOpenDatabase={() => setCurrentTab('database')}
+        appsScriptConfigured={isValidAppsScriptUrl(gsheetsConfig.appsScriptUrl)}
+        isSheetsSyncing={isSheetsSyncing}
+        sheetsSyncError={lastSheetsSyncError}
+        onLogout={handleLogout}
+        canScan={canAccessTab('scanner')}
+        profilePhotoUrl={currentProfilePhotoUrl}
+      />
+
+      {/* Super Admin Real-Time Supervision Popup Banner */}
+      {isSuperAdmin && livePopupAlert && (
+        <div className="fixed bottom-4 right-4 z-50 max-w-md w-[calc(100%-2rem)] bg-white border-2 border-amber-400 rounded-2xl shadow-2xl p-4 space-y-2.5 animate-fade-in">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div
+                className={`p-2 rounded-xl text-white shrink-0 ${
+                  livePopupAlert.type === 'membagi_layar'
+                    ? 'bg-amber-500'
+                    : livePopupAlert.type === 'login_ganda' ||
+                      livePopupAlert.type === 'keluar_aplikasi'
+                    ? 'bg-rose-600'
+                    : livePopupAlert.type === 'buat_tab_baru'
+                    ? 'bg-orange-600'
+                    : livePopupAlert.type === 'pindah_tab'
+                    ? 'bg-indigo-600'
+                    : livePopupAlert.type === 'keluar_browser' || livePopupAlert.type === 'logout'
+                    ? 'bg-slate-700'
+                    : 'bg-emerald-600'
+                }`}
+              >
+                {livePopupAlert.type === 'membagi_layar' ? (
+                  <SplitSquareHorizontal className="w-4 h-4" />
+                ) : livePopupAlert.type === 'login_ganda' ? (
+                  <MonitorSmartphone className="w-4 h-4" />
+                ) : livePopupAlert.type === 'buat_tab_baru' ? (
+                  <PlusSquare className="w-4 h-4" />
+                ) : livePopupAlert.type === 'keluar_aplikasi' ? (
+                  <AlertOctagon className="w-4 h-4" />
+                ) : livePopupAlert.type === 'pindah_tab' ? (
+                  <ArrowLeftRight className="w-4 h-4" />
+                ) : livePopupAlert.type === 'keluar_browser' || livePopupAlert.type === 'logout' ? (
+                  <LogOutIcon className="w-4 h-4" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4" />
+                )}
+              </div>
+              <div>
+                <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-700">
+                  Notifikasi Kontrol Admin
+                  {unreadAlertsCount > 1 ? ` · ${unreadAlertsCount} Baru` : ''}
+                </p>
+                <p className="text-xs font-bold text-slate-900">{livePopupAlert.userName}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setDismissedAlertIds((prev) => new Set([...prev, livePopupAlert.id]))
+              }
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              aria-label="Tutup notifikasi"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <p className="text-xs text-slate-700 leading-snug">{livePopupAlert.message}</p>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[10px] text-slate-400 font-mono">
+              {new Date(livePopupAlert.createdAt).toLocaleTimeString('id-ID', {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              })}
+              {livePopupAlert.deviceLabel ? ` · ${livePopupAlert.deviceLabel}` : ''}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleMarkAlertsRead}
+                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+              >
+                Tandai Dibaca
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedAlertIds((prev) => new Set([...prev, livePopupAlert.id]));
+                  setCurrentTab('akses');
+                }}
+                className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer"
+              >
+                Buka Kontrol Admin
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-1 w-full">
+        {/* Left Sidebar */}
+        <Sidebar
+          currentTab={effectiveTab}
+          onTabChange={(tab) => setCurrentTab(tab)}
+          currentUser={currentUser}
+          studentPortalConfig={studentPortalConfig}
+          studentAccount={currentStudentAccount}
+          teacherPortalConfig={teacherPortalConfig}
+          teacherAccount={currentTeacherAccount}
+          isMobileOpen={isMobileSidebarOpen}
+          onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          isDesktopOpen={isDesktopSidebarOpen}
+          onToggleDesktop={() => setIsDesktopSidebarOpen((prev) => !prev)}
+          totalAlpaToday={totalAlpaToday}
+          pendingUsersCount={pendingUsersCount}
+          unreadAlertsCount={unreadAlertsCount}
+          pinnedAnnouncementsCount={announcements.filter((a) => a.isPinned).length}
+          activeExamsCount={exams.filter((e) => e.examCategory !== 'remedial' && e.status === 'aktif').length}
+          activeRemedialExamsCount={exams.filter((e) => e.examCategory === 'remedial' && e.status === 'aktif').length}
+          liveExamAlertsCount={
+            examAttempts.filter(
+              (a) => a.status === 'terkunci' || (a.violationsCount || 0) > 0
+            ).length
+          }
+          menuOrder={menuOrderConfig.menuOrder}
+          onSaveMenuOrder={isSuperAdmin ? handleSaveMenuOrder : undefined}
+          profilePhotoUrl={currentProfilePhotoUrl}
+        />
+
+        {/* Main Content Area */}
+        <main
+          className={`flex-1 ${
+            isDesktopSidebarOpen ? 'lg:pl-64' : 'lg:pl-0'
+          } p-4 md:p-6 lg:p-8 w-full transition-[padding] duration-200`}
+        >
+          {!isSuperAdmin && allowedMenus.size === 0 && (
+            <div className="max-w-lg mx-auto my-12 p-8 rounded-2xl bg-white border border-slate-200 shadow-sm text-center space-y-2">
+              <ShieldAlert className="w-10 h-10 text-amber-500 mx-auto" />
+              <h2 className="text-lg font-extrabold text-slate-900">Semua Menu Dinonaktifkan</h2>
+              <p className="text-xs text-slate-500">
+                Saat ini seluruh menu untuk akun Anda dinonaktifkan oleh Super Admin. Silakan hubungi pengelola sekolah untuk mengaktifkan akses menu.
+              </p>
+            </div>
+          )}
+
+          {effectiveTab === 'dashboard_siswa' && canAccessTab('dashboard_siswa') && (
+            <StudentDashboardView
+              currentUser={currentUser}
+              student={
+                students.find((s) => s.id === currentUser.studentId) || null
+              }
+              studentAccount={
+                currentUser.studentId ? studentAccounts[currentUser.studentId] : undefined
+              }
+              attendanceRecords={academicRecords}
+              categories={categories}
+              portalConfig={studentPortalConfig}
+              personalAnnouncement={
+                currentUser.studentId
+                  ? studentPersonalAnnouncements[currentUser.studentId] || null
+                  : null
+              }
+              semesterRanks={semesterRanks}
+              schoolClasses={schoolClasses}
+              remedialRecords={remedialRecords}
+              remedialConfig={remedialConfig}
+              activeRemedialExamsCount={exams.filter((e) => e.examCategory === 'remedial' && e.status === 'aktif').length}
+              onOpenExam={canAccessTab('ujian') ? () => setCurrentTab('ujian') : undefined}
+              onOpenRemedialExam={canAccessTab('ujian_remedial') ? () => setCurrentTab('ujian_remedial') : undefined}
+              onOpenRanking={
+                canAccessTab('ranking_semester')
+                  ? () => setCurrentTab('ranking_semester')
+                  : undefined
+              }
+              onOpenSubjectRecap={
+                canAccessTab('rekap_mapel') ? () => setCurrentTab('rekap_mapel') : undefined
+              }
+              onOpenProfile={
+                canAccessTab('profil_siswa') ? () => setCurrentTab('profil_siswa') : undefined
+              }
+              onOpenRemedial={
+                canAccessTab('remedial') ? () => setCurrentTab('remedial') : undefined
+              }
+            />
+          )}
+
+          {effectiveTab === 'profil_siswa' && canAccessTab('profil_siswa') && (
+            <StudentProfileView
+              student={students.find((s) => s.id === currentUser.studentId) || null}
+              studentAccount={
+                currentUser.studentId ? studentAccounts[currentUser.studentId] : undefined
+              }
+              portalConfig={studentPortalConfig}
+              availableClasses={availableClasses}
+              onChangePassword={handleStudentChangePassword}
+              onUpdateOwnProfile={handleStudentUpdateOwnProfile}
+            />
+          )}
+
+          {effectiveTab === 'ranking_semester' && canAccessTab('ranking_semester') && (
+            <SemesterRankingView
+              currentUser={currentUser}
+              students={students}
+              schoolClasses={schoolClasses}
+              semesterRanks={semesterRanks}
+              onSaveRank={handleSaveSemesterRank}
+              onBatchSaveRanks={handleBatchSaveSemesterRanks}
+              onDeleteRank={handleDeleteSemesterRank}
+            />
+          )}
+
+          {effectiveTab === 'dashboard_guru' && canAccessTab('dashboard_guru') && (
+            <TeacherDashboardView
+              currentUser={currentUser}
+              teacher={currentTeacher}
+              teacherAccount={currentTeacherAccount}
+              portalConfig={teacherPortalConfig}
+              subjectRecords={subjectAttendanceRecords}
+              assignedSubjects={assignedTeacherSubjects}
+              onChangePassword={handleTeacherChangePassword}
+              onUpdateOwnProfile={handleTeacherUpdateOwnProfile}
+              onRequestAdminAccess={handleRequestTeacherAdminAccess}
+              onOpenPresensiMapel={
+                canAccessTab('presensi_mapel')
+                  ? () => setCurrentTab('presensi_mapel')
+                  : undefined
+              }
+              onOpenRekapMapel={
+                canAccessTab('rekap_mapel') ? () => setCurrentTab('rekap_mapel') : undefined
+              }
+              onOpenAdminDashboard={
+                canAccessTab('dashboard') ? () => setCurrentTab('dashboard') : undefined
+              }
+            />
+          )}
+
+          {effectiveTab === 'presensi_mapel' && canAccessTab('presensi_mapel') && (
+            <TeacherSubjectAttendanceView
+              assignedSubjects={assignedTeacherSubjects}
+              students={students}
+              subjectRecords={subjectAttendanceRecords}
+              currentUserName={currentUser.name}
+              isSuperAdmin={isSuperAdmin}
+              examSubjects={examSubjects}
+              schoolClasses={schoolClasses}
+              onAddAttendance={handleAddAttendance}
+              onBatchAddAttendance={handleBatchAddAttendance}
+              onDeleteRecord={handleDeleteRecord}
+              onOpenSubjectRecap={
+                canAccessTab('rekap_mapel') ? () => setCurrentTab('rekap_mapel') : undefined
+              }
+            />
+          )}
+
+          {effectiveTab === 'rekap_mapel' && canAccessTab('rekap_mapel') && (
+            currentUser.role === 'siswa' ? (
+              <StudentSubjectRecapView
+                student={students.find((s) => s.id === currentUser.studentId) || null}
+                subjectRecords={subjectAttendanceRecords}
+                teachers={teachers}
+                examSubjects={examSubjects}
+                schoolClasses={schoolClasses}
+                remedialRecords={remedialRecords}
+                remedialConfig={remedialConfig}
+              />
+            ) : (
+              <MonthlyRecapMatrix
+                students={students}
+                records={subjectAttendanceRecords}
+                categories={assignedSubjectCategories}
+                letterhead={letterhead}
+                onUpdateLetterhead={handleUpdateLetterhead}
+                userRole={currentUser.role}
+                subjectMode
+                subjectOwnerName={currentTeacher?.name || currentUser.name}
+                assignedSubjectNames={assignedTeacherSubjects}
+                examSubjects={examSubjects}
+                schoolClasses={schoolClasses}
+              />
+            )
+          )}
+
+          {effectiveTab === 'remedial' && canAccessTab('remedial') && (
+            currentUser.role === 'siswa' ? (
+              <StudentRemedialView
+                student={students.find((s) => s.id === currentUser.studentId) || null}
+                records={remedialRecords}
+                config={remedialConfig}
+                examSubjects={examSubjects}
+                schoolClasses={schoolClasses}
+                teachers={teachers}
+              />
+            ) : (
+              <RemedialView
+                currentUser={currentUser}
+                assignedSubjects={assignedTeacherSubjects}
+                examSubjects={examSubjects}
+                teachers={teachers}
+                students={students}
+                schoolClasses={schoolClasses}
+                records={remedialRecords}
+                config={remedialConfig}
+                isSuperAdmin={isSuperAdmin}
+                onSaveRecord={handleSaveRemedialRecord}
+                onBatchSaveRecords={handleBatchSaveRemedialRecords}
+                onDeleteRecord={handleDeleteRemedialRecord}
+                onDeleteRecordsBulk={handleDeleteRemedialRecordsBulk}
+                onSaveConfig={handleSaveRemedialConfig}
+              />
+            )
+          )}
+
+          {(effectiveTab === 'pengaturan_ujian' ||
+            effectiveTab === 'ujian' ||
+            effectiveTab === 'ujian_soal' ||
+            effectiveTab === 'ujian_pantau' ||
+            effectiveTab === 'ujian_rekap') &&
+            canAccessTab(effectiveTab) && (
+              <ExamPortalView
+                activeSection={
+                  effectiveTab as
+                    | 'pengaturan_ujian'
+                    | 'ujian'
+                    | 'ujian_soal'
+                    | 'ujian_pantau'
+                    | 'ujian_rekap'
+                }
+                currentUser={currentUser}
+                users={users}
+                teachers={teachers}
+                examSubjects={examSubjects}
+                studentAccounts={studentAccounts}
+                questions={examQuestions}
+                exams={exams}
+                attempts={examAttempts}
+                students={students}
+                availableClasses={availableClasses}
+                schoolClasses={schoolClasses}
+                letterhead={letterhead}
+                studentPortalConfig={studentPortalConfig}
+                onSaveExamSubject={handleSaveExamSubject}
+                onDeleteExamSubject={handleDeleteExamSubject}
+                onSaveQuestion={handleSaveExamQuestion}
+                onBatchSaveQuestions={handleBatchSaveExamQuestions}
+                onDeleteQuestion={handleDeleteExamQuestion}
+                onSaveExam={handleSaveExam}
+                onDeleteExam={handleDeleteExam}
+                onSaveAttempt={handleSaveExamAttempt}
+                onDeleteAttempt={handleDeleteExamAttempt}
+                onUpdateUser={handleUpdateUser}
+                onSaveStudentPortalConfig={handleSaveStudentPortalConfig}
+                onStudentActivityChange={handleStudentExamActivity}
+              />
+            )}
+
+          {effectiveTab === 'ujian_remedial' && canAccessTab('ujian_remedial') && (
+            currentUser.role === 'siswa' ? (
+              <StudentExamRunner
+                currentUser={currentUser}
+                student={students.find((s) => s.id === currentUser.studentId) || null}
+                exams={exams.filter((e) => e.examCategory === 'remedial')}
+                examSubjects={examSubjects}
+                schoolClasses={schoolClasses}
+                questions={examQuestions}
+                attempts={examAttempts}
+                examCategory="remedial"
+                onSaveAttempt={handleSaveExamAttempt}
+                onActivityChange={handleStudentExamActivity}
+              />
+            ) : (
+              <RemedialExamView
+                currentUser={currentUser}
+                teachers={teachers}
+                examSubjects={examSubjects}
+                schoolClasses={schoolClasses}
+                studentPortalConfig={studentPortalConfig}
+                questions={examQuestions}
+                exams={exams}
+                attempts={examAttempts}
+                students={students}
+                availableClasses={availableClasses}
+                letterhead={letterhead}
+                remedialRecords={remedialRecords}
+                remedialConfig={remedialConfig}
+                onSaveQuestion={handleSaveExamQuestion}
+                onBatchSaveQuestions={handleBatchSaveExamQuestions}
+                onDeleteQuestion={handleDeleteExamQuestion}
+                onSaveExam={handleSaveExam}
+                onDeleteExam={handleDeleteExam}
+                onSaveAttempt={handleSaveExamAttempt}
+                onDeleteAttempt={handleDeleteExamAttempt}
+                onSaveStudentPortalConfig={handleSaveStudentPortalConfig}
+              />
+            )
+          )}
+
+          {effectiveTab === 'dashboard' && canAccessTab('dashboard') && (
+            <DashboardView
+              students={students}
+              categories={categories}
+              attendanceRecords={academicRecords}
+              announcements={announcements}
+              currentUser={currentUser}
+              onNavigate={(tab) => setCurrentTab(tab)}
+              onQuickScan={() => setCurrentTab('scanner')}
+              onManualAttendance={() => isSuperAdmin && setIsManualModalOpen(true)}
+              onOpenAbsentInput={(cls) => {
+                if (!canAccessTab('izin_sakit_alpa')) return;
+                setAbsentClassFilter(cls || 'all');
+                setCurrentTab('izin_sakit_alpa');
+              }}
+              onQuickMarkAbsent={handleQuickMarkAbsent}
+              onSendWhatsApp={handleSendSingleWhatsApp}
+              onSelectClassFilter={(cls) => {
+                setSelectedClassFilter(cls);
+                setCurrentTab('presensi');
+              }}
+            />
+          )}
+
+          {effectiveTab === 'walas' && canAccessTab('walas') && (
+            <WalasView
+              currentUser={currentUser}
+              students={students}
+              categories={categories}
+              attendanceRecords={academicRecords}
+              schoolClasses={schoolClasses}
+              semesterRanks={canAccessTab('ranking_semester') ? semesterRanks : undefined}
+              onSaveSemesterRank={
+                canAccessTab('ranking_semester') ? handleSaveSemesterRank : undefined
+              }
+              onBatchSaveSemesterRanks={
+                canAccessTab('ranking_semester') ? handleBatchSaveSemesterRanks : undefined
+              }
+              onDeleteSemesterRank={
+                canAccessTab('ranking_semester') ? handleDeleteSemesterRank : undefined
+              }
+              onAddAttendance={handleAddAttendance}
+              onSendWhatsApp={handleSendSingleWhatsApp}
+              onNavigateRekap={
+                canAccessTab('rekap') ? () => setCurrentTab('rekap') : undefined
+              }
+            />
+          )}
+
+          {effectiveTab === 'scanner' && canAccessTab('scanner') && (
+            <QrScannerView
+              students={students}
+              categories={categories.filter((c) => c.isActive)}
+              attendanceRecords={academicRecords}
+              onAddAttendance={handleAddAttendance}
+              currentUserRole={currentUser.name}
+            />
+          )}
+
+          {effectiveTab === 'presensi' && canAccessTab('presensi') && (
+            <AttendanceTable
+              records={academicRecords}
+              students={students}
+              categories={categories}
+              currentUserId={currentUser.name}
+              userRole={currentUser.role}
+              initialClassFilter={selectedClassFilter}
+              onAddRecord={handleAddAttendance}
+              onBulkImportRecords={isSuperAdmin ? handleBulkImportAttendance : undefined}
+              onUpdateStatus={handleUpdateStatus}
+              onDeleteRecord={handleDeleteRecord}
+              onDeleteRecordsBulk={isSuperAdmin ? handleDeleteRecordsBulk : undefined}
+              onSendWhatsApp={handleSendSingleWhatsApp}
+              onClearAttendance={isSuperAdmin ? handleClearAllAttendance : undefined}
+              onOpenAbsentInput={
+                canAccessTab('izin_sakit_alpa')
+                  ? () => {
+                      setAbsentClassFilter(selectedClassFilter || 'all');
+                      setCurrentTab('izin_sakit_alpa');
+                    }
+                  : undefined
+              }
+            />
+          )}
+
+          {effectiveTab === 'organisasi' && canAccessTab('organisasi') && (
+            <OrganizationAttendanceView
+              organizations={organizations}
+              students={students}
+              attendanceRecords={attendanceRecords}
+              currentUserName={currentUser.name}
+              isSuperAdmin={isSuperAdmin}
+              onSaveOrganization={handleSaveOrganization}
+              onDeleteOrganization={handleDeleteOrganization}
+              onAddAttendance={handleAddAttendance}
+              onBatchAddAttendance={handleBatchAddAttendance}
+              onDeleteAttendanceRecord={isSuperAdmin ? handleDeleteRecord : undefined}
+            />
+          )}
+
+          {effectiveTab === 'izin_sakit_alpa' && canAccessTab('izin_sakit_alpa') && (
+            <AbsentInputView
+              students={students}
+              categories={categories}
+              attendanceRecords={academicRecords}
+              currentUserId={currentUser.name}
+              initialClassFilter={absentClassFilter}
+              onAddRecord={handleAddAttendance}
+              onBatchAddRecords={handleBatchAddAttendance}
+              onUpdateStatus={handleUpdateStatus}
+              onDeleteRecord={handleDeleteRecord}
+              onSendWhatsApp={handleSendSingleWhatsApp}
+            />
+          )}
+
+          {effectiveTab === 'rekap' && canAccessTab('rekap') && (
+            <MonthlyRecapMatrix
+              students={students}
+              records={academicRecords}
+              categories={categories}
+              letterhead={letterhead}
+              onUpdateLetterhead={handleUpdateLetterhead}
+              userRole={currentUser.role}
+              lockedClassId={currentUser.role === 'walas' ? currentUser.assignedClassId : undefined}
+            />
+          )}
+
+          {effectiveTab === 'pengumuman' && canAccessTab('pengumuman') && (
+            <AnnouncementsView
+              announcements={announcements}
+              currentUser={currentUser}
+              availableClasses={availableClasses}
+              onSaveAnnouncement={handleSaveAnnouncement}
+              onDeleteAnnouncement={handleDeleteAnnouncement}
+            />
+          )}
+
+          {effectiveTab === 'database' && canAccessTab('database') && (
+            <DatabaseManagerView
+              students={students}
+              attendanceRecords={academicRecords}
+              categories={categories}
+              users={users}
+              uploads={uploads}
+              currentUser={currentUser}
+              onBulkImportStudents={handleBulkImportStudents}
+              onBulkImportAttendance={handleBulkImportAttendance}
+              onCreateSharedNote={handleCreateSharedNote}
+              onDeleteUploadBatch={handleDeleteUploadBatch}
+              schoolName={letterhead.schoolName}
+              backupData={backupDataBundle}
+              gsheetsConfig={gsheetsConfig}
+              isSheetsSyncing={isSheetsSyncing}
+              sheetsSyncError={lastSheetsSyncError}
+              onUpdateGsheetsConfig={(next) => {
+                setGsheetsConfig(next);
+                saveGoogleSheetsConfig(next);
+              }}
+              onClearSyncError={() => setLastSheetsSyncError(null)}
+              onRestoreBackup={handleRestoreBackupPayload}
+              onPruneWebcamSnapshots={handlePruneWebcamSnapshots}
+              onRefreshPermanentData={handleRefreshPermanentData}
+            />
+          )}
+
+          {isSuperAdmin && effectiveTab === 'siswa' && (
+            <StudentList
+              students={students}
+              availableClasses={availableClasses}
+              schoolClasses={schoolClasses}
+              users={users}
+              letterhead={letterhead}
+              attendanceRecords={academicRecords}
+              studentAccounts={studentAccounts}
+              examAttempts={examAttempts}
+              exams={exams}
+              studentMonitoringEnabled={studentMonitoringEnabled}
+              activityRecordingEnabled={activityRecordingEnabled}
+              onToggleStudentMonitoring={handleToggleStudentMonitoring}
+              onAddStudent={handleAddStudent}
+              onUpdateStudent={handleUpdateStudent}
+              onBulkUpdateStudents={handleBulkUpdateStudents}
+              onChangeClassWalas={handleChangeClassWalas}
+              onDeleteStudent={handleDeleteStudent}
+              onDeleteStudentsBulk={handleDeleteStudentsBulk}
+              onGraduateStudents={handleGraduateStudents}
+              onBulkImport={handleBulkImportStudents}
+              userRole={currentUser.role}
+            />
+          )}
+
+          {isSuperAdmin && effectiveTab === 'guru' && (
+            <TeacherManagerView
+              teachers={teachers}
+              teacherAccounts={teacherAccounts}
+              portalConfig={teacherPortalConfig}
+              availableClasses={availableClasses}
+              examSubjects={examSubjects}
+              letterhead={letterhead}
+              isSuperAdmin={isSuperAdmin}
+              onAddTeacher={handleAddTeacher}
+              onUpdateTeacher={handleUpdateTeacher}
+              onBulkUpdateTeachers={handleBulkUpdateTeachers}
+              onDeleteTeacher={handleDeleteTeacher}
+              onDeleteTeachersBulk={handleDeleteTeachersBulk}
+              onBulkImportTeachers={handleBulkImportTeachers}
+              onSaveTeacherAccount={handleSaveTeacherAccount}
+              onSaveTeacherPortalConfig={handleSaveTeacherPortalConfig}
+            />
+          )}
+
+          {effectiveTab === 'kelas' && canAccessTab('kelas') && (
+            <ClassManagerView
+              schoolClasses={schoolClasses}
+              students={students}
+              users={users}
+              onSaveClass={handleSaveSchoolClass}
+              onDeleteClass={handleDeleteSchoolClass}
+              onChangeClassWalas={handleChangeClassWalas}
+              onGraduateStudents={handleGraduateStudents}
+              onPromoteStudentsToClass={handlePromoteStudentsToClass}
+            />
+          )}
+
+          {effectiveTab === 'mata_pelajaran' && canAccessTab('mata_pelajaran') && (
+            <SubjectManagerView
+              examSubjects={examSubjects}
+              teachers={teachers}
+              users={users}
+              availableClasses={availableClasses}
+              schoolClasses={schoolClasses}
+              currentUser={currentUser}
+              onSaveSubject={handleSaveExamSubject}
+              onDeleteSubject={handleDeleteExamSubject}
+            />
+          )}
+
+          {effectiveTab === 'kategori' && canAccessTab('kategori') && (
+            <CategoryManager
+              categories={categories}
+              onAddCategory={handleAddCategory}
+              onUpdateCategory={handleUpdateCategory}
+              onDeleteCategory={handleDeleteCategory}
+              userRole={currentUser.role}
+            />
+          )}
+
+          {effectiveTab === 'notifikasi' && canAccessTab('notifikasi') && (
+            <ParentNotificationCenter
+              students={students}
+              records={academicRecords}
+              categories={categories}
+              notifications={notifications}
+              onSendBatchNotification={handleSendBatchWhatsApp}
+              onSendSingleNotification={handleSendSingleWhatsApp}
+            />
+          )}
+
+          {effectiveTab === 'student_admin' && canAccessTab('student_admin') && (
+            <StudentAccountManagerView
+              students={students}
+              studentAccounts={studentAccounts}
+              portalConfig={studentPortalConfig}
+              isSuperAdmin={isSuperAdmin}
+              onSaveStudentAccount={handleSaveStudentAccount}
+              onSavePortalConfig={handleSaveStudentPortalConfig}
+              onUpdateStudent={handleUpdateStudent}
+            />
+          )}
+
+          {effectiveTab === 'student_announcements' && canAccessTab('student_announcements') && (
+            <StudentAnnouncementManagerView
+              students={students}
+              portalConfig={studentPortalConfig}
+              personalAnnouncements={studentPersonalAnnouncements}
+              currentUserName={currentUser.name}
+              onSavePortalConfig={handleSaveStudentPortalConfig}
+              onSavePersonalAnnouncement={handleSavePersonalAnnouncement}
+              onBatchSavePersonalAnnouncements={handleBatchSavePersonalAnnouncements}
+              onDeletePersonalAnnouncement={handleDeletePersonalAnnouncement}
+            />
+          )}
+
+          {isSuperAdmin && effectiveTab === 'akses' && (
+            <UserManagement
+              users={users}
+              students={students}
+              teachers={teachers}
+              availableClasses={availableClasses}
+              attendanceRecords={academicRecords}
+              currentUser={currentUser}
+              presenceAlerts={monitoredPresenceAlerts}
+              proctorSoundEnabled={proctorSoundEnabled}
+              adminNotificationsEnabled={adminNotificationsEnabled}
+              activityRecordingEnabled={activityRecordingEnabled}
+              onToggleProctorSound={handleToggleProctorSound}
+              onToggleAdminNotifications={handleToggleAdminNotifications}
+              onToggleActivityRecording={handleToggleActivityRecording}
+              onMarkAlertsRead={handleMarkAlertsRead}
+              onClearAlerts={handleClearAlerts}
+              onAddUser={handleAddUser}
+              onUpdateUser={handleUpdateUser}
+              onDeleteUser={handleDeleteUser}
+              onApproveTeacherAdmin={handleApproveTeacherAdmin}
+              onDeleteStudentsByClass={handleDeleteStudentsByClass}
+              onClearAllStudents={handleClearAllStudents}
+              onResetSystemData={handleResetSystemData}
+              onClearAttendance={handleClearAllAttendance}
+              menuOrder={menuOrderConfig.menuOrder}
+              onSaveMenuOrder={isSuperAdmin ? handleSaveMenuOrder : undefined}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Manual Attendance Modal (Super Admin only) */}
+      {isSuperAdmin && isManualModalOpen && (
+        <ManualAttendanceModal
+          students={students}
+          categories={categories.filter((c) => c.isActive)}
+          currentUserId={currentUser.name}
+          onSaveRecord={handleAddAttendance}
+          onClose={() => setIsManualModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
