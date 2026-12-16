@@ -211,24 +211,22 @@ export function Navbar({
             </button>
           )}
 
-          {/* Google Sheets Apps Script Database Quick Status (Super Admin only) */}
+          {/* Database & Google Sheets Sync Quick Status (Super Admin only) */}
           {isSuperAdmin && onOpenDatabase && (
             <button
               type="button"
               onClick={onOpenDatabase}
               title={
                 sheetsSyncError
-                  ? `Sinkronisasi Apps Script gagal: ${sheetsSyncError}`
+                  ? `Sinkronisasi gagal: ${sheetsSyncError}`
                   : appsScriptConfigured
-                  ? 'Sinkronisasi otomatis Google Sheets via Apps Script aktif — klik untuk kelola Database & Download Semua Data'
-                  : 'Apps Script Google Sheets belum dipasang — klik untuk pasang URL Web App'
+                  ? 'Sinkronisasi otomatis Google Sheets (tautan 1x) aktif — klik untuk kelola Database & Download Semua Data'
+                  : 'Sinkronisasi otomatis & muat data sesuai kebutuhan aktif — klik untuk kelola Database'
               }
               className={`hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
                 sheetsSyncError
                   ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
-                  : appsScriptConfigured
-                  ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
-                  : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
               }`}
             >
               <span
@@ -237,20 +235,18 @@ export function Navbar({
                     ? 'bg-rose-500'
                     : isSheetsSyncing
                     ? 'bg-amber-500 animate-ping'
-                    : appsScriptConfigured
-                    ? 'bg-emerald-500'
-                    : 'bg-amber-500'
+                    : 'bg-emerald-500'
                 }`}
               />
               <Database className="w-3.5 h-3.5" />
               <span>
                 {sheetsSyncError
-                  ? 'Sheets Error'
+                  ? 'Sync Error'
                   : isSheetsSyncing
-                  ? 'Sync Sheets...'
+                  ? 'Sync Data...'
                   : appsScriptConfigured
-                  ? 'Sheets Aktif'
-                  : 'Setup Apps Script'}
+                  ? 'Sheets Sinkron (1x)'
+                  : 'Sinkron Aktif'}
               </span>
             </button>
           )}

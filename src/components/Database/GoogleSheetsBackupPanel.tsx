@@ -35,12 +35,15 @@ import {
 } from '../../services/googleSheetsDatabase';
 import {
   generateAppsScriptBridgeCode,
-  inspectViaAppsScript,
   isValidAppsScriptUrl,
-  pullTablesViaAppsScript,
   pushTablesViaAppsScript,
   validateAppsScriptUrl,
 } from '../../services/sheetsBridgeService';
+import {
+  inspectTabsUnified,
+  pullTabsUnified,
+  saveOneTimeBridgeLinkOnServer,
+} from '../../services/onDemandDatabase';
 import {
   buildFullDataExcelWorkbook,
   createFullDataJsonExportString,
@@ -96,9 +99,8 @@ export function GoogleSheetsBackupPanel({
   } | null>(null);
 
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState | null>(null);
-  const [showAppsScriptGuide, setShowAppsScriptGuide] = useState(
-    () => !isValidAppsScriptUrl(gsheetsConfig.appsScriptUrl)
-  );
+  const [isEditingAppsScriptLink, setIsEditingAppsScriptLink] = useState(false);
+  const [showAppsScriptGuide, setShowAppsScriptGuide] = useState(false);
   const [showAppsScriptCode, setShowAppsScriptCode] = useState(false);
   const [appsScriptCopied, setAppsScriptCopied] = useState(false);
 
@@ -171,6 +173,11 @@ export function GoogleSheetsBackupPanel({
     };
     saveGoogleSheetsConfig(nextCfg);
     onUpdateConfig(nextCfg);
+    void saveOneTimeBridgeLinkOnServer({
+      spreadsheetId: cleanId,
+      appsScriptUrl: nextCfg.appsScriptUrl || '',
+      linkedBy: currentUserName,
+    });
     setSheetInput(cleanId);
     showSuccess(`Target Google Sheets disimpan (ID: ${cleanId}).`);
   };
@@ -185,13 +192,18 @@ export function GoogleSheetsBackupPanel({
     };
     saveGoogleSheetsConfig(nextCfg);
     onUpdateConfig(nextCfg);
+    void saveOneTimeBridgeLinkOnServer({
+      spreadsheetId: PRIMARY_GOOGLE_SHEET_ID,
+      appsScriptUrl: nextCfg.appsScriptUrl || '',
+      linkedBy: currentUserName,
+    });
     showSuccess('Target spreadsheet dikembalikan ke Sheet Utama sekolah.');
   };
 
-  const runInspectBridge = async (urlToUse: string, sheetIdToUse: string) => {
+  const runInspectBridge = async (urlToUse: string | undefined, sheetIdToUse: string) => {
     setIsInspectingDb(true);
     try {
-      const inspection = await inspectViaAppsScript(urlToUse, sheetIdToUse);
+      const inspection = await inspectTabsUnified(sheetIdToUse, urlToUse, backupData, schoolName);
       setDbInspection(inspection);
       return inspection;
     } finally {
@@ -208,8 +220,14 @@ export function GoogleSheetsBackupPanel({
       };
       saveGoogleSheetsConfig(clearedCfg);
       onUpdateConfig(clearedCfg);
+      void saveOneTimeBridgeLinkOnServer({
+        spreadsheetId: targetSheetId,
+        appsScriptUrl: '',
+        linkedBy: currentUserName,
+      });
       onClearSyncError?.();
-      showInfo('URL Google Apps Script dihapus.');
+      setIsEditingAppsScriptLink(false);
+      showInfo('Tautan Google Apps Script dihapus.');
       return;
     }
 
@@ -230,6 +248,11 @@ export function GoogleSheetsBackupPanel({
     };
     saveGoogleSheetsConfig(savedCfg);
     onUpdateConfig(savedCfg);
+    void saveOneTimeBridgeLinkOnServer({
+      spreadsheetId: cleanSheetId,
+      appsScriptUrl: validation.normalizedUrl,
+      linkedBy: currentUserName,
+    });
     onClearSyncError?.();
 
     setIsBusy(true);
@@ -241,7 +264,7 @@ export function GoogleSheetsBackupPanel({
         backupData,
         {
           schoolName,
-          syncedBy: `${currentUserName} (Simpan & Sync Awal)`,
+          syncedBy: `${currentUserName} (Penautan 1x)`,
         }
       );
       const summary = `${pushRes.totalRows.toLocaleString('id-ID')} baris di ${pushRes.syncedTabs} tab • Otomatis`;
@@ -253,9 +276,10 @@ export function GoogleSheetsBackupPanel({
       saveGoogleSheetsConfig(syncedCfg);
       onUpdateConfig(syncedCfg);
       const inspection = await runInspectBridge(validation.normalizedUrl, cleanSheetId);
+      setIsEditingAppsScriptLink(false);
       setShowAppsScriptGuide(false);
       showSuccess(
-        `Apps Script aktif & seluruh data (${summary}) langsung masuk ke "${inspection.spreadsheetTitle}"!`
+        `Tautan 1x berhasil disimpan & seluruh data (${summary}) tersinkron ke "${inspection.spreadsheetTitle}"!`
       );
     } catch (err) {
       showError(err);
@@ -265,18 +289,18 @@ export function GoogleSheetsBackupPanel({
   };
 
   const handleTestAppsScriptBridge = async () => {
-    const targetUrl = appsScriptInput.trim() || gsheetsConfig.appsScriptUrl || '';
-    const validation = validateAppsScriptUrl(targetUrl);
-    if (!validation.valid) {
-      showError(validation.reason || 'Masukkan URL Apps Script Web App (/exec) yang valid.');
+    const candidateUrl = (appsScriptInput.trim() || gsheetsConfig.appsScriptUrl || '').trim();
+    if (candidateUrl && !isValidAppsScriptUrl(candidateUrl)) {
+      const validation = validateAppsScriptUrl(candidateUrl);
+      showError(validation.reason || 'URL Apps Script Web App (/exec) tidak valid.');
       return;
     }
     setStatusBanner(null);
     try {
-      const inspection = await runInspectBridge(validation.normalizedUrl, targetSheetId);
+      const inspection = await runInspectBridge(candidateUrl || undefined, targetSheetId);
       onClearSyncError?.();
       showSuccess(
-        `Koneksi Apps Script berhasil! Ditemukan ${inspection.existingDbTabsCount}/${DB_SHEET_SPECS.length} tabel DB_* (${inspection.totalRows.toLocaleString('id-ID')} baris) pada "${inspection.spreadsheetTitle}".`
+        `Pemeriksaan berhasil! Ditemukan ${inspection.existingDbTabsCount}/${DB_SHEET_SPECS.length} tabel DB_* (${inspection.totalRows.toLocaleString('id-ID')} baris) pada "${inspection.spreadsheetTitle}".`
       );
     } catch (err) {
       showError(err);
@@ -287,12 +311,15 @@ export function GoogleSheetsBackupPanel({
     const targetUrl = (gsheetsConfig.appsScriptUrl || appsScriptInput).trim();
     const validation = validateAppsScriptUrl(targetUrl);
     if (!validation.valid) {
-      showError(validation.reason || 'Simpan URL Apps Script Web App (/exec) terlebih dahulu.');
+      showError(
+        validation.reason ||
+          'Untuk mengirim perubahan ke Google Sheets, tautkan URL Apps Script Web App (/exec) sekali saja.'
+      );
       return;
     }
 
     setPendingConfirm({
-      title: 'Kirim Semua Data ke Google Sheets via Apps Script?',
+      title: 'Kirim Semua Data ke Google Sheets?',
       description: `Sebanyak ${DB_SHEET_SPECS.length} tab database (DB_Siswa, DB_Guru, DB_Kelas, DB_Presensi, DB_Bank_Soal, DB_Jadwal_Ujian, DB_Nilai_Ujian, DB_Remedial, DB_Peringkat_Semester, DB_Pengumuman, DB_Konfigurasi, dll — total ~${totalTextRecordsCount.toLocaleString('id-ID')} baris) akan ditulis ke spreadsheet "${gsheetsConfig.spreadsheetTitle || targetSheetId}".`,
       confirmLabel: 'Kirim Semua ke Google Sheets',
       tone: 'emerald',
@@ -315,6 +342,11 @@ export function GoogleSheetsBackupPanel({
         };
         saveGoogleSheetsConfig(nextCfg);
         onUpdateConfig(nextCfg);
+        void saveOneTimeBridgeLinkOnServer({
+          spreadsheetId: targetSheetId,
+          appsScriptUrl: validation.normalizedUrl,
+          linkedBy: currentUserName,
+        });
         onClearSyncError?.();
         await runInspectBridge(validation.normalizedUrl, targetSheetId);
         showSuccess(`Berhasil mengirim semua data (${summary}) ke Google Sheets.`);
@@ -322,25 +354,15 @@ export function GoogleSheetsBackupPanel({
     });
   };
 
-  const requestPullViaAppsScript = async () => {
-    const targetUrl = (gsheetsConfig.appsScriptUrl || appsScriptInput).trim();
-    const validation = validateAppsScriptUrl(targetUrl);
-    if (!validation.valid) {
-      showError(validation.reason || 'Simpan URL Apps Script Web App (/exec) terlebih dahulu.');
-      return;
-    }
+  const requestPullFromSheets = async () => {
+    const activeUrl = (gsheetsConfig.appsScriptUrl || appsScriptInput).trim();
     setIsBusy(true);
     setStatusBanner(null);
     try {
-      const preview = await pullTablesViaAppsScript(
-        validation.normalizedUrl,
-        targetSheetId,
-        backupData,
-        {
-          schoolName,
-          pulledBy: currentUserName,
-        }
-      );
+      const preview = await pullTabsUnified(targetSheetId, activeUrl || undefined, backupData, {
+        schoolName,
+        pulledBy: currentUserName,
+      });
       setIsBusy(false);
       setPendingConfirm({
         title: 'Muat & Terapkan Data dari Google Sheets?',
@@ -349,13 +371,26 @@ export function GoogleSheetsBackupPanel({
         tone: 'amber',
         onConfirm: async () => {
           await onRestoreBackup(preview.payload, { skipRemotePush: true });
+          const discoveredUrl =
+            preview.discoveredAppsScriptUrl && isValidAppsScriptUrl(preview.discoveredAppsScriptUrl)
+              ? preview.discoveredAppsScriptUrl
+              : isValidAppsScriptUrl(activeUrl)
+              ? activeUrl
+              : gsheetsConfig.appsScriptUrl;
           const nextCfg: GoogleSheetsSyncConfig = {
             ...gsheetsConfig,
-            appsScriptUrl: validation.normalizedUrl,
+            appsScriptUrl: discoveredUrl,
             lastSheetsDbPullAt: new Date().toISOString(),
           };
           saveGoogleSheetsConfig(nextCfg);
           onUpdateConfig(nextCfg);
+          if (discoveredUrl && isValidAppsScriptUrl(discoveredUrl)) {
+            void saveOneTimeBridgeLinkOnServer({
+              spreadsheetId: targetSheetId,
+              appsScriptUrl: discoveredUrl,
+              linkedBy: currentUserName,
+            });
+          }
           onClearSyncError?.();
           showSuccess(
             `Berhasil menarik ${preview.totalRows.toLocaleString('id-ID')} baris data dari Google Sheets ke aplikasi.`
@@ -495,29 +530,27 @@ export function GoogleSheetsBackupPanel({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs uppercase font-extrabold tracking-wider text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-md">
-                Database Google Sheets Otomatis
+                Database &amp; Sinkronisasi Otomatis
               </span>
-              {hasAppsScriptBridge ? (
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-full">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      isSheetsSyncing ? 'bg-amber-500 animate-ping' : 'bg-emerald-600'
-                    }`}
-                  />
-                  {isSheetsSyncing ? 'Menyinkronkan...' : 'Apps Script Otomatis Aktif'}
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-800 bg-amber-100 px-2.5 py-0.5 rounded-full">
-                  Apps Script Belum Dipasang
-                </span>
-              )}
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isSheetsSyncing ? 'bg-amber-500 animate-ping' : 'bg-emerald-600'
+                  }`}
+                />
+                {isSheetsSyncing
+                  ? 'Menyinkronkan...'
+                  : hasAppsScriptBridge
+                  ? 'Sinkronisasi 2-Arah Aktif (1x Tautan)'
+                  : 'Sinkron Otomatis Aktif (Baca Langsung)'}
+              </span>
             </div>
             <h3 className="text-lg font-bold text-slate-900 mt-1.5 flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
-              <span>Sinkronisasi Otomatis Google Sheets (Apps Script Web App)</span>
+              <span>Database Sesuai Kebutuhan &amp; Sinkronisasi Google Sheets</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Seluruh 18 tabel data sekolah tersimpan otomatis ke Google Sheets tanpa pop-up login Google. Saat URL Apps Script disimpan atau ada data berubah, aplikasi langsung mengirim pembaruan ke Google Sheets.
+              Tabel dimuat otomatis saat menu dibuka dan setiap perubahan langsung tersinkron. Membaca maupun mengubah data tidak perlu menautkan ulang Apps Script — penautan Apps Script cukup dilakukan 1x bila ingin menulis balik otomatis ke Google Sheets.
             </p>
           </div>
 
@@ -559,13 +592,13 @@ export function GoogleSheetsBackupPanel({
           <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold">Kegagalan Auto-Sync Apps Script Terakhir:</p>
+              <p className="font-bold">Kegagalan Auto-Sync Terakhir:</p>
               <p className="mt-0.5">{sheetsSyncError}</p>
             </div>
           </div>
         )}
 
-        {/* Spreadsheet Target + Apps Script URL Inputs */}
+        {/* Spreadsheet Target + One-Time Apps Script Link */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2.5">
             <label
@@ -607,35 +640,75 @@ export function GoogleSheetsBackupPanel({
           </div>
 
           <div className="p-4 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-2.5">
-            <label
-              htmlFor="apps-script-url-input"
-              className="text-xs font-bold text-emerald-950 flex items-center gap-1.5"
-            >
-              <CloudUpload className="w-4 h-4 text-emerald-700" />
-              <span>2. URL Web App Google Apps Script (/exec) *</span>
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                id="apps-script-url-input"
-                type="url"
-                value={appsScriptInput}
-                onChange={(e) => setAppsScriptInput(e.target.value)}
-                placeholder="https://script.google.com/macros/s/.../exec"
-                className="flex-1 px-3 py-2 bg-white border border-emerald-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              />
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={handleSaveAndSyncAppsScript}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition cursor-pointer shrink-0"
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="apps-script-url-input"
+                className="text-xs font-bold text-emerald-950 flex items-center gap-1.5"
               >
-                {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Simpan &amp; Kirim Data</span>
-              </button>
+                <CloudUpload className="w-4 h-4 text-emerald-700" />
+                <span>2. Tautan Penulis Google Apps Script (Cukup 1x)</span>
+              </label>
+              {hasAppsScriptBridge && !isEditingAppsScriptLink && (
+                <button
+                  type="button"
+                  onClick={() => setIsEditingAppsScriptLink(true)}
+                  className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold transition cursor-pointer"
+                >
+                  Ubah Tautan
+                </button>
+              )}
             </div>
-            <p className="text-[11px] text-emerald-900">
-              Menyimpan URL akan langsung menulis 18 tabel <span className="font-mono">DB_*</span> ke Google Sheets Anda.
-            </p>
+
+            {hasAppsScriptBridge && !isEditingAppsScriptLink ? (
+              <div className="p-3 rounded-xl bg-white border border-emerald-200 flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="text-xs font-bold text-emerald-900">
+                    Tautan Aktif &amp; Tersimpan Permanen (Tidak Perlu Menautkan Ulang)
+                  </p>
+                  <p className="text-[11px] text-slate-500 font-mono truncate">
+                    {gsheetsConfig.appsScriptUrl}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="apps-script-url-input"
+                    type="url"
+                    value={appsScriptInput}
+                    onChange={(e) => setAppsScriptInput(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/.../exec (opsional)"
+                    className="flex-1 px-3 py-2 bg-white border border-emerald-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleSaveAndSyncAppsScript}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition cursor-pointer shrink-0"
+                  >
+                    {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Tautkan 1x &amp; Sinkronkan</span>
+                  </button>
+                  {hasAppsScriptBridge && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppsScriptInput(gsheetsConfig.appsScriptUrl || '');
+                        setIsEditingAppsScriptLink(false);
+                      }}
+                      className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold rounded-xl transition cursor-pointer shrink-0"
+                    >
+                      Batal
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-emerald-900">
+                  Cukup tempel sekali saja untuk mengaktifkan kirim otomatis ke Google Sheets di semua perangkat. Tanpa tautan ini pun aplikasi tetap bisa membaca Google Sheets &amp; menyinkronkan perubahan.
+                </p>
+              </>
+            )}
           </div>
         </div>
 
@@ -656,34 +729,36 @@ export function GoogleSheetsBackupPanel({
                         ? ` (${gsheetsConfig.lastSheetsDbPushSummary})`
                         : ''
                     }`
-                  : 'Belum ada riwayat pengiriman ke Google Sheets.'}
+                  : 'Sinkronisasi otomatis berjalan di latar belakang & tabel dimuat saat dibuka.'}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                disabled={isBusy || !hasAppsScriptBridge}
-                onClick={requestPushAllViaAppsScript}
-                className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
-              >
-                <CloudUpload className="w-4 h-4" />
-                <span>Kirim Semua ke Sheets</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isBusy || !hasAppsScriptBridge}
-                onClick={requestPullViaAppsScript}
+                disabled={isBusy}
+                onClick={requestPullFromSheets}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Tarik Data dari Sheets</span>
               </button>
 
+              {hasAppsScriptBridge && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={requestPushAllViaAppsScript}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
+                >
+                  <CloudUpload className="w-4 h-4" />
+                  <span>Kirim Semua ke Sheets</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                disabled={isInspectingDb || !appsScriptInput.trim()}
+                disabled={isInspectingDb}
                 onClick={handleTestAppsScriptBridge}
                 className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-300 text-xs font-semibold rounded-xl transition cursor-pointer"
               >

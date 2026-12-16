@@ -1118,10 +1118,10 @@ export function LoginModal({
               <Database className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
               <span>
                 {isDbSyncing || isSheetsSyncing
-                  ? 'Menyinkronkan data dengan Google Sheets...'
+                  ? 'Memuat data sesuai kebutuhan...'
                   : appsScriptConfigured
-                  ? 'Sinkronisasi otomatis Google Sheets (Apps Script) aktif'
-                  : 'Database lokal siap (aktifkan Apps Script setelah login)'}
+                  ? 'Sinkronisasi otomatis Google Sheets (1x tautan) aktif'
+                  : 'Sinkronisasi otomatis & muat data sesuai kebutuhan aktif'}
               </span>
             </div>
           </div>

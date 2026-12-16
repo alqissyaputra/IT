@@ -40,6 +40,7 @@ import { StorageService } from './services/storage';
 import {
   DatabaseBackupPayload,
   GoogleSheetsSyncConfig,
+  PRIMARY_GOOGLE_SHEET_ID,
   loadGoogleSheetsConfig,
   saveGoogleSheetsConfig,
 } from './services/googleSheetsService';
@@ -48,11 +49,18 @@ import {
   type DbSheetTabKey,
 } from './services/googleSheetsDatabase';
 import {
-  inspectViaAppsScript,
   isValidAppsScriptUrl,
-  pullTablesViaAppsScript,
   pushTablesViaAppsScript,
 } from './services/sheetsBridgeService';
+import {
+  buildPatchFromTabKeys,
+  fetchServerSyncBootstrap,
+  filterStaleTabKeys,
+  getRequiredTabsForContext,
+  pullTabsUnified,
+  pushStatePatchToServer,
+  saveOneTimeBridgeLinkOnServer,
+} from './services/onDemandDatabase';
 import { sanitizeDocId } from './services/crypto';
 import { getLocalDateStr } from './utils/dateUtils';
 import {
@@ -798,7 +806,10 @@ export default function App() {
   }, [currentUser?.id]);
 
   const applyDatabasePayload = useCallback((payload: DatabaseBackupPayload) => {
-    suppressAutoSheetsPushUntilRef.current = Date.now() + 5000;
+    suppressAutoSheetsPushUntilRef.current = Date.now() + 350;
+    setTimeout(() => {
+      suppressAutoSheetsPushUntilRef.current = 0;
+    }, 350);
     dirtySheetsTabsRef.current.clear();
     const d = payload.data;
     if (Array.isArray(d.students)) {
@@ -916,8 +927,41 @@ export default function App() {
   const isApplyingBroadcastRef = useRef<boolean>(false);
   const lastRemotePulledSigRef = useRef<string>('');
   const startupSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const loadedTabsAtRef = useRef<Partial<Record<DbSheetTabKey, number>>>({});
+  const dirtyServerTabsRef = useRef<Set<DbSheetTabKey>>(new Set());
+  const serverSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // BroadcastChannel multi-tab sync within the same browser + startup Apps Script pull/seed
+  // Helper to persist auto-discovered or server-synced one-time Apps Script link locally
+  const adoptBridgeConfigIfNew = useCallback(
+    (incomingSheetId?: string, incomingAppsScriptUrl?: string) => {
+      const cleanUrl = (incomingAppsScriptUrl || '').trim();
+      const cleanSheetId = (incomingSheetId || '').trim();
+      if (!isValidAppsScriptUrl(cleanUrl) && !cleanSheetId) return;
+
+      const prevCfg = gsheetsConfigRef.current;
+      const nextSheetId = cleanSheetId || prevCfg.spreadsheetId || PRIMARY_GOOGLE_SHEET_ID;
+      const nextUrl = isValidAppsScriptUrl(cleanUrl) ? cleanUrl : prevCfg.appsScriptUrl;
+
+      if (nextSheetId === prevCfg.spreadsheetId && nextUrl === prevCfg.appsScriptUrl) {
+        return;
+      }
+
+      const nextCfg: GoogleSheetsSyncConfig = {
+        ...prevCfg,
+        spreadsheetId: nextSheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${nextSheetId}/edit`,
+        appsScriptUrl: nextUrl,
+        autoSheetsDbSyncEnabled: true,
+        autoSheetsDbRealtimeOnChange: true,
+      };
+      saveGoogleSheetsConfig(nextCfg);
+      setGsheetsConfig(nextCfg);
+      gsheetsConfigRef.current = nextCfg;
+    },
+    []
+  );
+
+  // BroadcastChannel multi-tab sync + central server bootstrap + lightweight startup tabs load
   useEffect(() => {
     let bc: BroadcastChannel | null = null;
     try {
@@ -934,6 +978,10 @@ export default function App() {
             return;
           }
           isApplyingBroadcastRef.current = true;
+          const now = Date.now();
+          (Object.keys(computeSheetsTabSignatures(msg.payload)) as DbSheetTabKey[]).forEach((k) => {
+            loadedTabsAtRef.current[k] = now;
+          });
           applyDatabasePayload({
             schemaVersion: '3.0-gsheets',
             backupId: 'bc-sync',
@@ -961,22 +1009,94 @@ export default function App() {
       // BroadcastChannel unsupported
     }
 
-    // Automatic startup sync if Apps Script Web App bridge URL is configured
-    const cfg = gsheetsConfigRef.current;
-    if (isValidAppsScriptUrl(cfg.appsScriptUrl) && cfg.spreadsheetId) {
+    const bootstrapStartup = async () => {
       setIsDbSyncing(true);
-      const startupPromise = inspectViaAppsScript(cfg.appsScriptUrl!, cfg.spreadsheetId)
-        .then(async (inspection) => {
-          if (inspection.existingDbTabsCount > 0 && inspection.totalRows > 0) {
-            const pulled = await pullTablesViaAppsScript(
-              cfg.appsScriptUrl!,
-              cfg.spreadsheetId,
+      try {
+        // 1. Check central server bootstrap (one-time linked bridge URL + latest synced state)
+        const serverBoot = await fetchServerSyncBootstrap();
+        const localCfg = gsheetsConfigRef.current;
+        let activeSheetId = localCfg.spreadsheetId || PRIMARY_GOOGLE_SHEET_ID;
+        let activeBridgeUrl = localCfg.appsScriptUrl || '';
+
+        if (serverBoot) {
+          const serverBridgeUrl = (serverBoot.bridgeConfig?.appsScriptUrl || '').trim();
+          const serverSheetId = (serverBoot.bridgeConfig?.spreadsheetId || '').trim();
+
+          if (isValidAppsScriptUrl(serverBridgeUrl) && serverBridgeUrl !== activeBridgeUrl) {
+            activeBridgeUrl = serverBridgeUrl;
+            activeSheetId = serverSheetId || activeSheetId;
+            adoptBridgeConfigIfNew(activeSheetId, activeBridgeUrl);
+          } else if (isValidAppsScriptUrl(activeBridgeUrl) && !isValidAppsScriptUrl(serverBridgeUrl)) {
+            void saveOneTimeBridgeLinkOnServer({
+              spreadsheetId: activeSheetId,
+              appsScriptUrl: activeBridgeUrl,
+              linkedBy: 'Sinkronisasi Otomatis Perangkat',
+            });
+          }
+
+          if (serverBoot.dbState && Object.keys(serverBoot.dbState).length > 0) {
+            const mergedData: DatabaseBackupPayload['data'] = {
+              ...backupDataRef.current,
+              ...(serverBoot.dbState as Partial<DatabaseBackupPayload['data']>),
+            };
+            applyDatabasePayload({
+              schemaVersion: '3.0-server-sync',
+              backupId: 'server-bootstrap',
+              schoolName:
+                (mergedData.letterhead?.schoolName as string) ||
+                schoolNameRef.current ||
+                'SMA IT AL ITTIHAD',
+              exportedAt: serverBoot.updatedAt || new Date().toISOString(),
+              exportedBy: 'Sinkron Server',
+              mode: 'full',
+              counts: {
+                students: mergedData.students?.length || 0,
+                attendanceRecords: mergedData.attendanceRecords?.length || 0,
+                teachers: mergedData.teachers?.length || 0,
+                examQuestions: mergedData.examQuestions?.length || 0,
+                exams: mergedData.exams?.length || 0,
+                examAttempts: mergedData.examAttempts?.length || 0,
+                remedialRecords: mergedData.remedialRecords?.length || 0,
+              },
+              data: mergedData,
+            });
+          }
+        }
+
+        // 2. Load ONLY lightweight startup tabs from Google Sheets (works with or without Apps Script!)
+        const startupTabKeys = getRequiredTabsForContext('startup');
+        if (activeSheetId) {
+          try {
+            const pulled = await pullTabsUnified(
+              activeSheetId,
+              activeBridgeUrl,
               backupDataRef.current,
               {
                 schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
-                pulledBy: 'Startup Apps Script',
+                pulledBy: 'Muat Awal (Sesuai Kebutuhan)',
+                onlyTabKeys: startupTabKeys,
               }
             );
+
+            const now = Date.now();
+            startupTabKeys.forEach((k) => {
+              loadedTabsAtRef.current[k] = now;
+            });
+
+            if (
+              pulled.discoveredAppsScriptUrl &&
+              isValidAppsScriptUrl(pulled.discoveredAppsScriptUrl) &&
+              !isValidAppsScriptUrl(activeBridgeUrl)
+            ) {
+              activeBridgeUrl = pulled.discoveredAppsScriptUrl;
+              adoptBridgeConfigIfNew(activeSheetId, activeBridgeUrl);
+              void saveOneTimeBridgeLinkOnServer({
+                spreadsheetId: activeSheetId,
+                appsScriptUrl: activeBridgeUrl,
+                linkedBy: 'Auto-Discover Sheets',
+              });
+            }
+
             applyDatabasePayload(pulled.payload);
             const nextCfg: GoogleSheetsSyncConfig = {
               ...gsheetsConfigRef.current,
@@ -984,35 +1104,20 @@ export default function App() {
             };
             saveGoogleSheetsConfig(nextCfg);
             setGsheetsConfig(nextCfg);
-          } else {
-            // Remote sheet has no populated DB_* tables yet — seed all 18 tabs automatically
-            const pushRes = await pushTablesViaAppsScript(
-              cfg.appsScriptUrl!,
-              cfg.spreadsheetId,
-              backupDataRef.current,
-              {
-                schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
-                syncedBy: 'Inisialisasi Otomatis Apps Script',
-              }
-            );
-            const nextCfg: GoogleSheetsSyncConfig = {
-              ...gsheetsConfigRef.current,
-              lastSheetsDbPushAt: pushRes.syncedAt,
-              lastSheetsDbPushSummary: `${pushRes.totalRows.toLocaleString('id-ID')} baris di ${pushRes.syncedTabs} tab • Init`,
-            };
-            saveGoogleSheetsConfig(nextCfg);
-            setGsheetsConfig(nextCfg);
+            setLastSheetsSyncError(null);
+          } catch (err) {
+            // Only surface sync error if user explicitly linked an Apps Script Web App and it failed
+            if (isValidAppsScriptUrl(activeBridgeUrl)) {
+              setLastSheetsSyncError(err instanceof Error ? err.message : String(err));
+            }
           }
-          setLastSheetsSyncError(null);
-        })
-        .catch((err) => {
-          setLastSheetsSyncError(err instanceof Error ? err.message : String(err));
-        })
-        .finally(() => {
-          setIsDbSyncing(false);
-        });
-      startupSyncPromiseRef.current = startupPromise;
-    }
+        }
+      } finally {
+        setIsDbSyncing(false);
+      }
+    };
+
+    startupSyncPromiseRef.current = bootstrapStartup();
 
     return () => {
       if (bc) {
@@ -1020,7 +1125,7 @@ export default function App() {
         broadcastChannelRef.current = null;
       }
     };
-  }, [applyDatabasePayload]);
+  }, [applyDatabasePayload, adoptBridgeConfigIfNew]);
 
   // Save offline mirrors to localStorage for all 18 Google Sheets tables + alerts
   useEffect(() => {
@@ -1197,25 +1302,36 @@ export default function App() {
 
   const pullFromGoogleSheets = useCallback(async (): Promise<void> => {
     const cfg = gsheetsConfigRef.current;
-    const targetId = cfg.spreadsheetId;
-    if (!targetId) {
-      throw new Error('ID Spreadsheet target belum dikonfigurasi.');
-    }
-    if (!isValidAppsScriptUrl(cfg.appsScriptUrl)) {
-      throw new Error('URL Web App Apps Script (/exec) belum dikonfigurasi pada menu Database.');
-    }
+    const targetId = cfg.spreadsheetId || PRIMARY_GOOGLE_SHEET_ID;
     setIsSheetsSyncing(true);
     try {
-      const pulled = await pullTablesViaAppsScript(
-        cfg.appsScriptUrl!,
+      const pulled = await pullTabsUnified(
         targetId,
+        cfg.appsScriptUrl,
         backupDataRef.current,
         {
           schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
-          pulledBy: currentUserRef.current?.name || 'Apps Script Bridge',
+          pulledBy: currentUserRef.current?.name || 'Sinkronisasi Sheets',
         }
       );
+      const now = Date.now();
+      (Object.keys(computeSheetsTabSignatures(pulled.payload.data)) as DbSheetTabKey[]).forEach((k) => {
+        loadedTabsAtRef.current[k] = now;
+      });
+      if (
+        pulled.discoveredAppsScriptUrl &&
+        isValidAppsScriptUrl(pulled.discoveredAppsScriptUrl) &&
+        !isValidAppsScriptUrl(cfg.appsScriptUrl)
+      ) {
+        adoptBridgeConfigIfNew(targetId, pulled.discoveredAppsScriptUrl);
+        void saveOneTimeBridgeLinkOnServer({
+          spreadsheetId: targetId,
+          appsScriptUrl: pulled.discoveredAppsScriptUrl,
+          linkedBy: 'Auto-Discover Pull',
+        });
+      }
       applyDatabasePayload(pulled.payload);
+      void pushStatePatchToServer(pulled.payload.data);
       const nextCfg: GoogleSheetsSyncConfig = {
         ...gsheetsConfigRef.current,
         lastSheetsDbPullAt: new Date().toISOString(),
@@ -1225,12 +1341,26 @@ export default function App() {
       setLastSheetsSyncError(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setLastSheetsSyncError(msg);
+      if (isValidAppsScriptUrl(cfg.appsScriptUrl)) {
+        setLastSheetsSyncError(msg);
+      }
       throw err;
     } finally {
       setIsSheetsSyncing(false);
     }
-  }, [applyDatabasePayload]);
+  }, [applyDatabasePayload, adoptBridgeConfigIfNew]);
+
+  const flushDirtyServerPatch = useCallback(async (keepalive: boolean = false) => {
+    if (serverSyncTimerRef.current) {
+      clearTimeout(serverSyncTimerRef.current);
+      serverSyncTimerRef.current = null;
+    }
+    const keys = Array.from(dirtyServerTabsRef.current);
+    if (keys.length === 0) return;
+    dirtyServerTabsRef.current.clear();
+    const patch = buildPatchFromTabKeys(backupDataRef.current, keys);
+    await pushStatePatchToServer(patch, keepalive);
+  }, []);
 
   const flushDirtySheetsTabs = useCallback(async () => {
     if (realtimeSheetsTimerRef.current) {
@@ -1258,7 +1388,6 @@ export default function App() {
     if (changedKeys.length === 0) return;
     dirtySheetsTabsRef.current.clear();
 
-    // If no full initial push has ever completed, push all 18 tabs so nothing is missing in Sheets
     const needsFullInitialPush = !cfg.lastSheetsDbPushAt;
 
     isSheetsPushingRef.current = true;
@@ -1306,7 +1435,7 @@ export default function App() {
     }
   }, []);
 
-  // Immediate change-triggered sync into Google Sheets (~2s debounce per changed tab) + BroadcastChannel
+  // Immediate change-triggered sync to central server, BroadcastChannel, and (if linked once) Apps Script
   useEffect(() => {
     const nextSigs = computeSheetsTabSignatures(backupDataBundle);
     const prevSigs = prevSheetsSignaturesRef.current;
@@ -1318,6 +1447,11 @@ export default function App() {
       (k) => nextSigs[k] !== prevSigs[k]
     );
     if (changedKeys.length === 0) return;
+
+    const now = Date.now();
+    changedKeys.forEach((k) => {
+      loadedTabsAtRef.current[k] = now;
+    });
 
     if (!isApplyingBroadcastRef.current && broadcastChannelRef.current) {
       const sigStr = Object.values(nextSigs).join('|');
@@ -1335,8 +1469,21 @@ export default function App() {
       }
     }
 
-    if (Date.now() < suppressAutoSheetsPushUntilRef.current) return;
+    if (Date.now() < suppressAutoSheetsPushUntilRef.current) {
+      suppressAutoSheetsPushUntilRef.current = 0;
+      return;
+    }
 
+    // Always synchronize mutations cleanly to central server store (works without Apps Script linked!)
+    changedKeys.forEach((k) => dirtyServerTabsRef.current.add(k));
+    if (serverSyncTimerRef.current) {
+      clearTimeout(serverSyncTimerRef.current);
+    }
+    serverSyncTimerRef.current = setTimeout(() => {
+      void flushDirtyServerPatch(false);
+    }, 350);
+
+    // Additionally push changed tabs to Google Sheets if Apps Script was linked once
     const cfg = gsheetsConfigRef.current;
     const user = currentUserRef.current;
     const hasBridge = isValidAppsScriptUrl(cfg.appsScriptUrl);
@@ -1354,19 +1501,27 @@ export default function App() {
     if (realtimeSheetsTimerRef.current) {
       clearTimeout(realtimeSheetsTimerRef.current);
     }
-    const waitMs = Math.max(2000, sheetsPushBackoffUntilRef.current - Date.now());
+    const waitMs = Math.max(1500, sheetsPushBackoffUntilRef.current - Date.now());
     realtimeSheetsTimerRef.current = setTimeout(() => {
       void flushDirtySheetsTabs();
     }, waitMs);
-  }, [backupDataBundle, flushDirtySheetsTabs]);
+  }, [backupDataBundle, flushDirtyServerPatch, flushDirtySheetsTabs]);
 
   useEffect(() => {
+    const handlePageHide = () => {
+      void flushDirtyServerPatch(true);
+    };
+    window.addEventListener('pagehide', handlePageHide);
     return () => {
+      window.removeEventListener('pagehide', handlePageHide);
       if (realtimeSheetsTimerRef.current) {
         clearTimeout(realtimeSheetsTimerRef.current);
       }
+      if (serverSyncTimerRef.current) {
+        clearTimeout(serverSyncTimerRef.current);
+      }
     };
-  }, []);
+  }, [flushDirtyServerPatch]);
 
   // Periodic + initial full sync when Apps Script URL is active
   useEffect(() => {
@@ -2847,6 +3002,11 @@ export default function App() {
   const handleRestoreBackupPayload = useCallback(
     async (payload: DatabaseBackupPayload, options?: { skipRemotePush?: boolean }) => {
       applyDatabasePayload(payload);
+      const now = Date.now();
+      (Object.keys(computeSheetsTabSignatures(payload.data)) as DbSheetTabKey[]).forEach((k) => {
+        loadedTabsAtRef.current[k] = now;
+      });
+      void pushStatePatchToServer(payload.data);
       if (options?.skipRemotePush) return;
       const cfg = gsheetsConfigRef.current;
       if (!cfg.spreadsheetId || !isValidAppsScriptUrl(cfg.appsScriptUrl)) return;
@@ -3065,6 +3225,91 @@ export default function App() {
   const effectiveTab =
     currentUser && !canAccessTab(currentTab) ? fallbackTab : currentTab;
   effectiveTabRef.current = effectiveTab;
+
+  // On-demand lazy database loader: only fetch remote DB_* tables required by the active menu/view
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    const targetId = gsheetsConfig.spreadsheetId || PRIMARY_GOOGLE_SHEET_ID;
+    if (!targetId) return;
+
+    const neededKeys = getRequiredTabsForContext(effectiveTab);
+    const staleKeys = filterStaleTabKeys(neededKeys, loadedTabsAtRef.current);
+    if (staleKeys.length === 0) return;
+
+    let cancelled = false;
+    const loadContextTables = async () => {
+      if (startupSyncPromiseRef.current) {
+        try {
+          await startupSyncPromiseRef.current;
+        } catch {
+          // ignore startup errors
+        }
+      }
+      if (cancelled) return;
+
+      const freshStaleKeys = filterStaleTabKeys(neededKeys, loadedTabsAtRef.current);
+      if (freshStaleKeys.length === 0) return;
+
+      setIsDbSyncing(true);
+      try {
+        const pulled = await pullTabsUnified(
+          targetId,
+          gsheetsConfigRef.current.appsScriptUrl,
+          backupDataRef.current,
+          {
+            schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+            pulledBy: `${currentUser.name} (${effectiveTab})`,
+            onlyTabKeys: freshStaleKeys,
+          }
+        );
+        if (cancelled) return;
+
+        const now = Date.now();
+        freshStaleKeys.forEach((k) => {
+          loadedTabsAtRef.current[k] = now;
+        });
+
+        if (
+          pulled.discoveredAppsScriptUrl &&
+          isValidAppsScriptUrl(pulled.discoveredAppsScriptUrl) &&
+          !isValidAppsScriptUrl(gsheetsConfigRef.current.appsScriptUrl)
+        ) {
+          adoptBridgeConfigIfNew(targetId, pulled.discoveredAppsScriptUrl);
+          void saveOneTimeBridgeLinkOnServer({
+            spreadsheetId: targetId,
+            appsScriptUrl: pulled.discoveredAppsScriptUrl,
+            linkedBy: 'Auto-Discover On-Demand',
+          });
+        }
+
+        applyDatabasePayload(pulled.payload);
+        setLastSheetsSyncError(null);
+      } catch {
+        // Silent graceful fallback: local state & central server store continue serving without blocking UI
+        const now = Date.now();
+        freshStaleKeys.forEach((k) => {
+          loadedTabsAtRef.current[k] = now;
+        });
+      } finally {
+        if (!cancelled) {
+          setIsDbSyncing(false);
+        }
+      }
+    };
+
+    void loadContextTables();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentUser?.id,
+    currentUser?.name,
+    effectiveTab,
+    gsheetsConfig.spreadsheetId,
+    gsheetsConfig.appsScriptUrl,
+    applyDatabasePayload,
+    adoptBridgeConfigIfNew,
+  ]);
 
   const assignedTeacherSubjects = useMemo(
     () =>
@@ -3598,7 +3843,7 @@ export default function App() {
         onOpenExamSettings={() => setCurrentTab('pengaturan_ujian')}
         onOpenDatabase={() => setCurrentTab('database')}
         appsScriptConfigured={isValidAppsScriptUrl(gsheetsConfig.appsScriptUrl)}
-        isSheetsSyncing={isSheetsSyncing}
+        isSheetsSyncing={isSheetsSyncing || isDbSyncing}
         sheetsSyncError={lastSheetsSyncError}
         onLogout={handleLogout}
         canScan={canAccessTab('scanner')}

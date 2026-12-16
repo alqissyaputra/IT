@@ -308,7 +308,7 @@ export interface SheetsDbTabPayload {
 
 export function buildAllTabPayloads(
   data: DatabaseBackupPayload['data'],
-  options: { schoolName: string; syncedBy: string }
+  options: { schoolName: string; syncedBy: string; appsScriptUrl?: string }
 ): SheetsDbTabPayload[] {
   const nowIso = new Date().toISOString();
 
@@ -770,6 +770,16 @@ export function buildAllTabPayloads(
       'Metadata sinkronisasi database Google Sheets',
       nowIso,
     ],
+    ...(options.appsScriptUrl
+      ? [
+          [
+            'appsScriptBridge',
+            safeJson({ appsScriptUrl: options.appsScriptUrl }),
+            'URL Web App Apps Script (Penautan Tunggal)',
+            nowIso,
+          ],
+        ]
+      : []),
   ];
 
   return [
@@ -1051,6 +1061,7 @@ export interface SheetsDbPullPreview {
   totalRows: number;
   pulledTabsCount: number;
   spreadsheetTitle: string;
+  discoveredAppsScriptUrl?: string;
 }
 
 export function mapSheetRowsByHeader(rows: unknown[][] | undefined): Array<Record<string, string>> {
@@ -1164,6 +1175,32 @@ export function parseAllTabRowsToBackupPayload(
         }))
     : fallbackData.schoolClasses;
 
+  const normalizeTimeCell = (raw: string | undefined, fallback: string): string => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return fallback;
+    const hhmmMatch = trimmed.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    if (hhmmMatch) {
+      return `${hhmmMatch[1].padStart(2, '0')}:${hhmmMatch[2]}`;
+    }
+    if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) {
+      const dt = new Date(trimmed);
+      if (!Number.isNaN(dt.getTime())) {
+        try {
+          const formatted = dt.toLocaleTimeString('en-GB', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+            timeZone: 'Asia/Jakarta',
+          });
+          if (/^\d{2}:\d{2}$/.test(formatted)) return formatted;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return trimmed;
+  };
+
   const categories: AttendanceCategory[] = hasTab(DB_SHEET_TABS.CATEGORIES)
     ? getRows(DB_SHEET_TABS.CATEGORIES)
         .filter((r) => r.ID || r.Nama_Kategori)
@@ -1171,8 +1208,8 @@ export function parseAllTabRowsToBackupPayload(
           id: r.ID || `cat-${r.Kode || Math.random().toString(36).slice(2, 6)}`,
           name: r.Nama_Kategori || '',
           code: r.Kode || '',
-          startTime: r.Jam_Mulai || '07:00',
-          endTime: r.Jam_Selesai || '08:00',
+          startTime: normalizeTimeCell(r.Jam_Mulai, '07:00'),
+          endTime: normalizeTimeCell(r.Jam_Selesai, '08:00'),
           lateToleranceMinutes: parseNumCell(r.Toleransi_Menit, 0),
           activeDays: parseJsonCell<number[]>(r.Hari_Aktif_JSON, [1, 2, 3, 4, 5]),
           isRequired: parseBoolCell(r.Wajib, true),
@@ -1540,6 +1577,7 @@ export function parseAllTabRowsToBackupPayload(
   let studentPortalConfig = fallbackData.studentPortalConfig;
   let teacherPortalConfig = fallbackData.teacherPortalConfig;
   let menuOrderConfig = fallbackData.menuOrderConfig;
+  let discoveredAppsScriptUrl: string | undefined;
 
   if (hasTab(DB_SHEET_TABS.CONFIG)) {
     for (const row of getRows(DB_SHEET_TABS.CONFIG)) {
@@ -1571,6 +1609,11 @@ export function parseAllTabRowsToBackupPayload(
           row.Nilai_JSON,
           fallbackData.menuOrderConfig
         );
+      } else if (key === 'appsScriptBridge') {
+        const parsedBridge = parseJsonCell<{ appsScriptUrl?: string }>(row.Nilai_JSON, {});
+        if (typeof parsedBridge.appsScriptUrl === 'string' && parsedBridge.appsScriptUrl.trim()) {
+          discoveredAppsScriptUrl = parsedBridge.appsScriptUrl.trim();
+        }
       }
     }
   }
@@ -1631,6 +1674,7 @@ export function parseAllTabRowsToBackupPayload(
     tabCounts,
     totalRows,
     pulledTabsCount: presentSpecs.length,
+    discoveredAppsScriptUrl,
   };
 }
 

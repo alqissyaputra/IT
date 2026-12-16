@@ -463,15 +463,15 @@ export function DashboardView({
           <button
             type="button"
             onClick={() => setSelectedSessionId('all')}
-            className={`p-3 rounded-xl border text-left transition cursor-pointer tabular-nums ${
+            className={`group p-3 rounded-xl border text-left cursor-pointer tabular-nums transition-[transform,translate,box-shadow,border-color,background-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-0.5 hover:shadow-md active:translate-y-0 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 motion-reduce:transition-none motion-reduce:transform-none ${
               selectedSessionId === 'all'
-                ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500'
-                : 'bg-slate-50/70 hover:bg-slate-100 border-slate-200'
+                ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500 shadow-xs'
+                : 'bg-slate-50/70 hover:bg-white border-slate-200 hover:border-emerald-300'
             }`}
           >
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-extrabold text-slate-900">Semua Sesi Hari Ini</span>
-              <span className="text-[10px] font-mono font-bold text-emerald-700">
+              <span className="text-[10px] font-mono font-bold text-emerald-700 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-105 motion-reduce:transition-none motion-reduce:transform-none">
                 {dayRecords.length} log
               </span>
             </div>
@@ -494,17 +494,17 @@ export function DashboardView({
                   key={category.id}
                   type="button"
                   onClick={() => setSelectedSessionId(category.id)}
-                  className={`p-3 rounded-xl border text-left transition cursor-pointer tabular-nums ${
+                  className={`group p-3 rounded-xl border text-left cursor-pointer tabular-nums transition-[transform,translate,box-shadow,border-color,background-color] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-0.5 hover:shadow-md active:translate-y-0 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 motion-reduce:transition-none motion-reduce:transform-none ${
                     isSelected
-                      ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500'
-                      : 'bg-slate-50/70 hover:bg-slate-100 border-slate-200'
+                      ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500 shadow-xs'
+                      : 'bg-slate-50/70 hover:bg-white border-slate-200 hover:border-emerald-300'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-xs font-extrabold text-slate-900 truncate">
                       {category.name}
                     </span>
-                    <span className="text-[10px] font-mono font-bold text-emerald-700 shrink-0">
+                    <span className="text-[10px] font-mono font-bold text-emerald-700 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-105 motion-reduce:transition-none motion-reduce:transform-none">
                       {masukTotal}/{totalStudents}
                     </span>
                   </div>

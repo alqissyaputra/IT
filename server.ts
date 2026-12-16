@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import fs from 'fs/promises';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -7,6 +8,77 @@ import type { GoogleGenAI, Schema } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const DATA_DIR = path.resolve(__dirname, '.data');
+const SYNC_STORE_PATH = path.join(DATA_DIR, 'app-sync-store.json');
+
+interface PersistedBridgeConfig {
+  spreadsheetId: string;
+  appsScriptUrl: string;
+  linkedAt?: string;
+  linkedBy?: string;
+}
+
+interface PersistedSyncStore {
+  bridgeConfig: PersistedBridgeConfig;
+  dbState: Record<string, unknown> | null;
+  updatedAt: string | null;
+  revision: number;
+}
+
+const DEFAULT_SYNC_STORE: PersistedSyncStore = {
+  bridgeConfig: {
+    spreadsheetId: '1Z3Nc21LTm3H90e8kpmnTcG2uGnzGbfXORMxdlwuGwPs',
+    appsScriptUrl: '',
+  },
+  dbState: null,
+  updatedAt: null,
+  revision: 0,
+};
+
+let syncStoreCache: PersistedSyncStore | null = null;
+
+async function readSyncStore(): Promise<PersistedSyncStore> {
+  if (syncStoreCache) return syncStoreCache;
+  try {
+    const raw = await fs.readFile(SYNC_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedSyncStore>;
+    syncStoreCache = {
+      bridgeConfig: {
+        spreadsheetId:
+          typeof parsed.bridgeConfig?.spreadsheetId === 'string' &&
+          parsed.bridgeConfig.spreadsheetId.trim()
+            ? parsed.bridgeConfig.spreadsheetId.trim()
+            : DEFAULT_SYNC_STORE.bridgeConfig.spreadsheetId,
+        appsScriptUrl:
+          typeof parsed.bridgeConfig?.appsScriptUrl === 'string'
+            ? parsed.bridgeConfig.appsScriptUrl.trim()
+            : '',
+        linkedAt: parsed.bridgeConfig?.linkedAt,
+        linkedBy: parsed.bridgeConfig?.linkedBy,
+      },
+      dbState:
+        parsed.dbState && typeof parsed.dbState === 'object' && !Array.isArray(parsed.dbState)
+          ? (parsed.dbState as Record<string, unknown>)
+          : null,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      revision: typeof parsed.revision === 'number' ? parsed.revision : 0,
+    };
+    return syncStoreCache;
+  } catch {
+    syncStoreCache = { ...DEFAULT_SYNC_STORE, bridgeConfig: { ...DEFAULT_SYNC_STORE.bridgeConfig } };
+    return syncStoreCache;
+  }
+}
+
+async function writeSyncStore(next: PersistedSyncStore): Promise<void> {
+  syncStoreCache = next;
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(SYNC_STORE_PATH, JSON.stringify(next), 'utf8');
+  } catch (err) {
+    console.warn('Warning: failed to persist .data/app-sync-store.json:', err);
+  }
+}
 
 function resolvePort(): number {
   const args = process.argv.slice(2);
@@ -124,10 +196,120 @@ async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Pro
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, port: PORT });
+  });
+
+  app.get('/api/sync/bootstrap', async (req, res) => {
+    const store = await readSyncStore();
+    const skipState = req.query.includeState === '0';
+    res.json({
+      ok: true,
+      bridgeConfig: store.bridgeConfig,
+      dbState: skipState ? null : store.dbState,
+      updatedAt: store.updatedAt,
+      revision: store.revision,
+    });
+  });
+
+  app.post('/api/sync/link', async (req, res) => {
+    try {
+      const store = await readSyncStore();
+      const rawSheetId =
+        typeof req.body?.spreadsheetId === 'string' ? req.body.spreadsheetId.trim() : '';
+      const rawAppsScriptUrl =
+        typeof req.body?.appsScriptUrl === 'string' ? req.body.appsScriptUrl.trim() : '';
+      const linkedBy =
+        typeof req.body?.linkedBy === 'string' ? req.body.linkedBy.trim() : 'Admin';
+
+      if (
+        rawAppsScriptUrl &&
+        !/^https:\/\/script\.google(usercontent)?\.com\/.+/i.test(rawAppsScriptUrl)
+      ) {
+        res.status(400).json({ ok: false, error: 'URL Apps Script tidak valid.' });
+        return;
+      }
+
+      const nextStore: PersistedSyncStore = {
+        ...store,
+        bridgeConfig: {
+          spreadsheetId: rawSheetId || store.bridgeConfig.spreadsheetId,
+          appsScriptUrl: rawAppsScriptUrl,
+          linkedAt: new Date().toISOString(),
+          linkedBy,
+        },
+      };
+      await writeSyncStore(nextStore);
+      res.json({ ok: true, bridgeConfig: nextStore.bridgeConfig });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan tautan.',
+      });
+    }
+  });
+
+  app.post('/api/sync/state', async (req, res) => {
+    try {
+      const store = await readSyncStore();
+      const patch = req.body?.patch;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        res.status(400).json({ ok: false, error: 'Payload state tidak valid.' });
+        return;
+      }
+      const nextDbState: Record<string, unknown> = {
+        ...(store.dbState || {}),
+        ...(patch as Record<string, unknown>),
+      };
+      const nextStore: PersistedSyncStore = {
+        ...store,
+        dbState: nextDbState,
+        updatedAt: new Date().toISOString(),
+        revision: store.revision + 1,
+      };
+      await writeSyncStore(nextStore);
+      res.json({ ok: true, updatedAt: nextStore.updatedAt, revision: nextStore.revision });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyinkronkan state.',
+      });
+    }
+  });
+
+  app.get('/api/sheets/gviz-read', async (req, res) => {
+    try {
+      const spreadsheetId = String(req.query.spreadsheetId || '').trim();
+      const tabName = String(req.query.tabName || '').trim();
+      if (!/^[a-zA-Z0-9_-]{10,120}$/.test(spreadsheetId)) {
+        res.status(400).json({ ok: false, error: 'Spreadsheet ID tidak valid.' });
+        return;
+      }
+      if (!tabName || tabName.length > 80) {
+        res.status(400).json({ ok: false, error: 'Nama sheet tidak valid.' });
+        return;
+      }
+      const gvizUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        spreadsheetId
+      )}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tabName)}`;
+      const response = await fetch(gvizUrl, { redirect: 'follow' });
+      const text = await response.text();
+      if (!response.ok) {
+        res.status(response.status).json({
+          ok: false,
+          error: `Google Sheets gviz merespons HTTP ${response.status}`,
+        });
+        return;
+      }
+      res.json({ ok: true, rawText: text });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membaca Google Sheets secara langsung.',
+      });
+    }
   });
 
   app.post('/api/exam/analyze-questions', async (req, res) => {

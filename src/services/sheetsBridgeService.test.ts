@@ -4,6 +4,7 @@ import type { DatabaseBackupPayload } from './googleSheetsService';
 import { DB_SHEET_SPECS } from './googleSheetsDatabase';
 import {
   inspectViaAppsScript,
+  parseGvizResponseTextToRows,
   pullTablesViaAppsScript,
   pushTablesViaAppsScript,
   validateAppsScriptUrl,
@@ -210,3 +211,35 @@ test('inspectViaAppsScript and pullTablesViaAppsScript parse server counts and r
     globalThis.fetch = originalFetch;
   }
 });
+
+test('parseGvizResponseTextToRows converts Google Visualization JSONP response and rejects HTML', () => {
+  assert.equal(parseGvizResponseTextToRows('<!DOCTYPE html><html>Sign in</html>'), null);
+  assert.equal(
+    parseGvizResponseTextToRows('/*O_o*/\ngoogle.visualization.Query.setResponse({"status":"error"});'),
+    null
+  );
+
+  const validGviz = `/*O_o*/\ngoogle.visualization.Query.setResponse(${JSON.stringify({
+    version: '0.6',
+    status: 'ok',
+    table: {
+      cols: [
+        { id: 'A', label: 'ID' },
+        { id: 'B', label: 'Nama_Lengkap' },
+      ],
+      rows: [
+        { c: [{ v: 'std-10' }, { v: 'Hasan Al-Banna' }] },
+        { c: [{ v: 'std-11' }, null] },
+      ],
+    },
+  })});`;
+
+  const rows = parseGvizResponseTextToRows(validGviz);
+  assert.ok(rows);
+  assert.deepEqual(rows, [
+    ['ID', 'Nama_Lengkap'],
+    ['std-10', 'Hasan Al-Banna'],
+    ['std-11', ''],
+  ]);
+});
+

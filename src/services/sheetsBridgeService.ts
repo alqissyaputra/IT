@@ -105,7 +105,10 @@ export async function pushTablesViaAppsScript(
     throw new Error(validation.reason || 'URL Web App Google Apps Script tidak valid.');
   }
 
-  const allPayloads = buildAllTabPayloads(data, options);
+  const allPayloads = buildAllTabPayloads(data, {
+    ...options,
+    appsScriptUrl: validation.normalizedUrl,
+  });
   const filterSet =
     options.onlyTabKeys && options.onlyTabKeys.length > 0
       ? new Set(options.onlyTabKeys)
@@ -161,18 +164,23 @@ export async function pushTablesViaAppsScript(
 }
 
 /**
- * Pull all existing DB_* tabs via Google Apps Script Web App bridge.
+ * Pull requested (or all) existing DB_* tabs via Google Apps Script Web App bridge.
  */
 export async function pullTablesViaAppsScript(
   appsScriptUrl: string,
   spreadsheetId: string,
   fallbackData: DatabaseBackupPayload['data'],
-  options: { schoolName: string; pulledBy: string }
+  options: { schoolName: string; pulledBy: string; onlyTabKeys?: DbSheetTabKey[] }
 ): Promise<SheetsDbPullPreview> {
   const validation = validateAppsScriptUrl(appsScriptUrl);
   if (!validation.valid) {
     throw new Error(validation.reason || 'URL Web App Google Apps Script tidak valid.');
   }
+
+  const targetSpecs =
+    options.onlyTabKeys && options.onlyTabKeys.length > 0
+      ? DB_SHEET_SPECS.filter((s) => options.onlyTabKeys!.includes(s.key))
+      : DB_SHEET_SPECS;
 
   const res = await fetch(validation.normalizedUrl, {
     method: 'POST',
@@ -180,7 +188,7 @@ export async function pullTablesViaAppsScript(
     body: JSON.stringify({
       action: 'pullTables',
       spreadsheetId,
-      tabNames: DB_SHEET_SPECS.map((s) => s.tabName),
+      tabNames: targetSpecs.map((s) => s.tabName),
     }),
   });
 
@@ -220,6 +228,124 @@ export async function pullTablesViaAppsScript(
   return {
     ...parsed,
     spreadsheetTitle: body.spreadsheetTitle || 'Spreadsheet Sekolah (Apps Script)',
+  };
+}
+
+/**
+ * Parse Google Sheets Visualization API (`tqx=out:json`) response text into raw 2D table rows
+ * [headersRow, ...dataRows] compatible with `mapSheetRowsByHeader`.
+ */
+export function parseGvizResponseTextToRows(rawText: string): unknown[][] | null {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed || trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<html')) {
+    return null;
+  }
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+
+  try {
+    const parsed = JSON.parse(trimmed.slice(start, end + 1)) as {
+      status?: string;
+      table?: {
+        cols?: Array<{ label?: string; id?: string }>;
+        rows?: Array<{ c?: Array<{ v?: unknown; f?: string } | null> }>;
+      };
+    };
+    if (parsed.status === 'error' || !parsed.table) return null;
+    const cols = parsed.table.cols || [];
+    const headerRow = cols.map((c) => (c.label || c.id || '').trim());
+    const dataRows = (parsed.table.rows || []).map((r) =>
+      (r.c || []).map((cell) => {
+        if (!cell) return '';
+        if (typeof cell.v === 'string' && cell.v.startsWith('Date(') && cell.f) {
+          return cell.f;
+        }
+        if (cell.v !== undefined && cell.v !== null) return cell.v;
+        return cell.f ?? '';
+      })
+    );
+    // Sometimes gviz includes headers in row 0 when headers=0 or cols labels are empty
+    const hasNamedHeaders = headerRow.some(Boolean);
+    if (!hasNamedHeaders && dataRows.length > 0) {
+      return dataRows;
+    }
+    return [headerRow, ...dataRows];
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPublicGvizTabText(spreadsheetId: string, tabName: string): Promise<string | null> {
+  // Prefer local server proxy first (avoids browser CORS issues), fall back to direct gviz URL on static hosts
+  if (typeof window !== 'undefined' && !window.location.hostname.endsWith('github.io')) {
+    try {
+      const apiRes = await fetch(
+        `/api/sheets/gviz-read?spreadsheetId=${encodeURIComponent(
+          spreadsheetId
+        )}&tabName=${encodeURIComponent(tabName)}`
+      );
+      if (apiRes.ok) {
+        const json = (await apiRes.json()) as { ok?: boolean; rawText?: string };
+        if (json.ok && json.rawText) return json.rawText;
+      }
+    } catch {
+      // Fallback to direct fetch below
+    }
+  }
+
+  try {
+    const directRes = await fetch(
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        spreadsheetId
+      )}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(tabName)}`
+    );
+    if (!directRes.ok) return null;
+    return await directRes.text();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pull requested DB_* tabs directly from Google Sheets without requiring an Apps Script link
+ * (works whenever the target Google Sheet has viewer link sharing enabled).
+ */
+export async function pullTablesViaPublicSheet(
+  spreadsheetId: string,
+  fallbackData: DatabaseBackupPayload['data'],
+  options: { schoolName: string; pulledBy: string; onlyTabKeys?: DbSheetTabKey[] }
+): Promise<SheetsDbPullPreview> {
+  const targetSpecs =
+    options.onlyTabKeys && options.onlyTabKeys.length > 0
+      ? DB_SHEET_SPECS.filter((s) => options.onlyTabKeys!.includes(s.key))
+      : DB_SHEET_SPECS;
+
+  const existingSet = new Set<string>();
+  const tabRowsMap = new Map<string, Array<Record<string, string>>>();
+
+  await Promise.all(
+    targetSpecs.map(async (spec) => {
+      const rawText = await fetchPublicGvizTabText(spreadsheetId, spec.tabName);
+      if (!rawText) return;
+      const rows = parseGvizResponseTextToRows(rawText);
+      if (rows && rows.length > 0) {
+        existingSet.add(spec.tabName);
+        tabRowsMap.set(spec.tabName, mapSheetRowsByHeader(rows));
+      }
+    })
+  );
+
+  if (existingSet.size === 0) {
+    throw new Error(
+      'Spreadsheet belum memiliki tabel DB_* yang dapat dibaca langsung, atau akses berbagi Google Sheet masih privat.'
+    );
+  }
+
+  const parsed = parseAllTabRowsToBackupPayload(tabRowsMap, existingSet, fallbackData, options);
+  return {
+    ...parsed,
+    spreadsheetTitle: 'Spreadsheet Sekolah (Baca Langsung)',
   };
 }
 
