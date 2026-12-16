@@ -98,7 +98,7 @@ export async function pushTablesViaAppsScript(
   appsScriptUrl: string,
   spreadsheetId: string,
   data: DatabaseBackupPayload['data'],
-  options: { schoolName: string; syncedBy: string; onlyTabKeys?: DbSheetTabKey[] }
+  options: { schoolName: string; syncedBy: string; onlyTabKeys?: DbSheetTabKey[]; keepalive?: boolean }
 ): Promise<SheetsDbPushResult> {
   const validation = validateAppsScriptUrl(appsScriptUrl);
   if (!validation.valid) {
@@ -128,17 +128,22 @@ export async function pushTablesViaAppsScript(
     };
   }
 
+  const payloadJson = JSON.stringify({
+    action: 'pushTables',
+    spreadsheetId,
+    tabs: tabPayloads.map((t) => ({
+      tabName: t.tabName,
+      rows: t.rows,
+    })),
+  });
+  // Browser fetch keepalive enforces ~64KB body cap
+  const useKeepalive = Boolean(options.keepalive) && payloadJson.length <= 60_000;
+
   const res = await fetch(validation.normalizedUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      action: 'pushTables',
-      spreadsheetId,
-      tabs: tabPayloads.map((t) => ({
-        tabName: t.tabName,
-        rows: t.rows,
-      })),
-    }),
+    body: payloadJson,
+    ...(useKeepalive ? { keepalive: true } : {}),
   });
 
   const body = await parseAppsScriptJsonResponse<{ ok?: boolean; error?: string }>(res);

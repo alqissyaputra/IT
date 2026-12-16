@@ -54,13 +54,25 @@ import {
 } from './services/sheetsBridgeService';
 import {
   buildPatchFromTabKeys,
+  canUseServerSyncApi,
   fetchServerSyncBootstrap,
   filterStaleTabKeys,
   getRequiredTabsForContext,
   pullTabsUnified,
   pushStatePatchToServer,
   saveOneTimeBridgeLinkOnServer,
+  type ServerSyncStatePatch,
 } from './services/onDemandDatabase';
+import {
+  clearDeltaForTabKeys,
+  createEmptyLocalDelta,
+  getTabKeysFromDataPatch,
+  mergeBackupDataWithRemote,
+  mergeNotificationLogs,
+  mergePresenceAlerts,
+  recordDeltaBetweenBundles,
+  type LocalSyncDeltaState,
+} from './services/syncMerge';
 import { sanitizeDocId } from './services/crypto';
 import { getLocalDateStr } from './utils/dateUtils';
 import {
@@ -805,124 +817,6 @@ export default function App() {
     };
   }, [currentUser?.id]);
 
-  const applyDatabasePayload = useCallback((payload: DatabaseBackupPayload) => {
-    suppressAutoSheetsPushUntilRef.current = Date.now() + 350;
-    setTimeout(() => {
-      suppressAutoSheetsPushUntilRef.current = 0;
-    }, 350);
-    dirtySheetsTabsRef.current.clear();
-    const d = payload.data;
-    if (Array.isArray(d.students)) {
-      setStudents(d.students);
-      setCurrentUser((prev) => {
-        if (!prev || prev.role !== 'siswa' || !prev.studentId) return prev;
-        const matched = d.students.find((s) => s.id === prev.studentId);
-        if (!matched || matched.status !== 'aktif') return null;
-        if (
-          matched.name !== prev.name ||
-          matched.classId !== prev.assignedClassId ||
-          matched.nis !== prev.username
-        ) {
-          return {
-            ...prev,
-            name: matched.name,
-            username: matched.nis,
-            assignedClassId: matched.classId,
-          };
-        }
-        return prev;
-      });
-    }
-    if (Array.isArray(d.attendanceRecords)) setAttendanceRecords(d.attendanceRecords);
-    if (Array.isArray(d.categories) && d.categories.length > 0) setCategories(d.categories);
-    if (Array.isArray(d.teachers)) {
-      setTeachers(d.teachers);
-      setCurrentUser((prev) => {
-        if (!prev || !prev.teacherId) return prev;
-        const matched = d.teachers.find((t) => t.id === prev.teacherId);
-        if (!matched || matched.status !== 'aktif') return null;
-        const isApprovedAdmin =
-          matched.isAdmin === true &&
-          matched.adminApprovalStatus !== 'pending' &&
-          matched.adminApprovalStatus !== 'rejected';
-        const nextApproval: User['approvalStatus'] =
-          matched.adminApprovalStatus && matched.adminApprovalStatus !== 'none'
-            ? matched.adminApprovalStatus
-            : isApprovedAdmin
-            ? 'approved'
-            : undefined;
-        const nextRole = matched.assignedClassId ? 'walas' : 'guru';
-        if (
-          matched.name !== prev.name ||
-          matched.badgeNumber !== prev.username ||
-          matched.assignedClassId !== prev.assignedClassId ||
-          matched.email !== prev.email ||
-          isApprovedAdmin !== Boolean(prev.isAdmin) ||
-          nextApproval !== prev.approvalStatus ||
-          nextRole !== prev.role
-        ) {
-          return {
-            ...prev,
-            name: matched.name,
-            username: matched.badgeNumber,
-            email: matched.email,
-            role: nextRole,
-            assignedClassId: matched.assignedClassId,
-            isAdmin: isApprovedAdmin,
-            approvalStatus: nextApproval,
-          };
-        }
-        return prev;
-      });
-    }
-    if (Array.isArray(d.schoolClasses)) setSchoolClasses(d.schoolClasses);
-    if (Array.isArray(d.examSubjects)) setExamSubjects(d.examSubjects);
-    if (Array.isArray(d.examQuestions)) setExamQuestions(d.examQuestions);
-    if (Array.isArray(d.exams)) setExams(d.exams);
-    if (Array.isArray(d.examAttempts)) setExamAttempts(d.examAttempts);
-    if (Array.isArray(d.remedialRecords)) setRemedialRecords(d.remedialRecords);
-    if (d.remedialConfig) setRemedialConfig(d.remedialConfig);
-    if (Array.isArray(d.announcements)) setAnnouncements(d.announcements);
-    if (Array.isArray(d.organizations) && d.organizations.length > 0) setOrganizations(d.organizations);
-    if (d.letterhead && d.letterhead.schoolName) setLetterhead(d.letterhead);
-    if (Array.isArray(d.semesterRanks)) setSemesterRanks(d.semesterRanks);
-    if (d.studentAccounts) setStudentAccounts(d.studentAccounts);
-    if (d.teacherAccounts) setTeacherAccounts(d.teacherAccounts);
-    if (d.studentPortalConfig) setStudentPortalConfig(d.studentPortalConfig);
-    if (d.teacherPortalConfig) setTeacherPortalConfig(d.teacherPortalConfig);
-    if (Array.isArray(d.users) && d.users.length > 0) {
-      setUsers(d.users);
-      setCurrentUser((prev) => {
-        if (!prev || prev.role === 'siswa' || prev.teacherId) return prev;
-        const updated = d.users!.find((u) => u.id === prev.id);
-        if (!updated) return prev;
-        if (
-          updated.role !== 'super_admin' &&
-          (updated.isAdmin !== true ||
-            updated.approvalStatus === 'pending' ||
-            updated.approvalStatus === 'rejected')
-        ) {
-          return null;
-        }
-        return updated;
-      });
-    }
-    if (Array.isArray(d.uploads)) setUploads(d.uploads);
-    if (d.studentPersonalAnnouncements) setStudentPersonalAnnouncements(d.studentPersonalAnnouncements);
-    if (d.menuOrderConfig && Array.isArray(d.menuOrderConfig.menuOrder)) {
-      const mergedOrder = {
-        ...d.menuOrderConfig,
-        menuOrder: mergeWithDefaultMenuOrder(d.menuOrderConfig.menuOrder),
-      };
-      setMenuOrderConfig(mergedOrder);
-      try {
-        window.localStorage?.setItem('alittihad_menu_order_v1', JSON.stringify(mergedOrder));
-      } catch {
-        // ignore storage error
-      }
-    }
-  }, []);
-
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const isApplyingBroadcastRef = useRef<boolean>(false);
   const lastRemotePulledSigRef = useRef<string>('');
@@ -930,6 +824,194 @@ export default function App() {
   const loadedTabsAtRef = useRef<Partial<Record<DbSheetTabKey, number>>>({});
   const dirtyServerTabsRef = useRef<Set<DbSheetTabKey>>(new Set());
   const serverSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localDeltaRef = useRef<LocalSyncDeltaState>(createEmptyLocalDelta());
+  const prevBundleForDeltaRef = useRef<DatabaseBackupPayload['data'] | null>(null);
+  const suppressedRemoteTabSigsRef = useRef<Partial<Record<DbSheetTabKey, string>>>({});
+  const skippedDeltaRemoteTabSigsRef = useRef<Partial<Record<DbSheetTabKey, string>>>({});
+  const suppressedRemoteAlertsSigRef = useRef<string>('');
+  const suppressedRemoteNotifsSigRef = useRef<string>('');
+  const isBackgroundPullingRef = useRef<boolean>(false);
+  const lastFocusPullAtRef = useRef<number>(0);
+
+  const commitMergedDataToState = useCallback(
+    (
+      d: DatabaseBackupPayload['data'],
+      options?: {
+        clearLocalDirty?: boolean;
+        tabKeysToSuppressEcho?: DbSheetTabKey[];
+        dirtyTabKeysKept?: Set<DbSheetTabKey>;
+      }
+    ) => {
+      if (options?.clearLocalDirty) {
+        dirtySheetsTabsRef.current.clear();
+        dirtyServerTabsRef.current.clear();
+        localDeltaRef.current = createEmptyLocalDelta();
+        suppressedRemoteTabSigsRef.current = computeSheetsTabSignatures(d);
+        skippedDeltaRemoteTabSigsRef.current = computeSheetsTabSignatures(d);
+      } else if (options?.tabKeysToSuppressEcho && options.tabKeysToSuppressEcho.length > 0) {
+        const nextSigs = computeSheetsTabSignatures(d);
+        for (const k of options.tabKeysToSuppressEcho) {
+          skippedDeltaRemoteTabSigsRef.current[k] = nextSigs[k];
+          if (!options.dirtyTabKeysKept?.has(k)) {
+            suppressedRemoteTabSigsRef.current[k] = nextSigs[k];
+          }
+        }
+      }
+
+      if (Array.isArray(d.students)) {
+        setStudents(d.students);
+        setCurrentUser((prev) => {
+          if (!prev || prev.role !== 'siswa' || !prev.studentId) return prev;
+          const matched = d.students.find((s) => s.id === prev.studentId);
+          if (!matched || matched.status !== 'aktif') return null;
+          if (
+            matched.name !== prev.name ||
+            matched.classId !== prev.assignedClassId ||
+            matched.nis !== prev.username
+          ) {
+            return {
+              ...prev,
+              name: matched.name,
+              username: matched.nis,
+              assignedClassId: matched.classId,
+            };
+          }
+          return prev;
+        });
+      }
+      if (Array.isArray(d.attendanceRecords)) setAttendanceRecords(d.attendanceRecords);
+      if (Array.isArray(d.categories) && d.categories.length > 0) setCategories(d.categories);
+      if (Array.isArray(d.teachers)) {
+        setTeachers(d.teachers);
+        setCurrentUser((prev) => {
+          if (!prev || !prev.teacherId) return prev;
+          const matched = d.teachers.find((t) => t.id === prev.teacherId);
+          if (!matched || matched.status !== 'aktif') return null;
+          const isApprovedAdmin =
+            matched.isAdmin === true &&
+            matched.adminApprovalStatus !== 'pending' &&
+            matched.adminApprovalStatus !== 'rejected';
+          const nextApproval: User['approvalStatus'] =
+            matched.adminApprovalStatus && matched.adminApprovalStatus !== 'none'
+              ? matched.adminApprovalStatus
+              : isApprovedAdmin
+              ? 'approved'
+              : undefined;
+          const nextRole = matched.assignedClassId ? 'walas' : 'guru';
+          if (
+            matched.name !== prev.name ||
+            matched.badgeNumber !== prev.username ||
+            matched.assignedClassId !== prev.assignedClassId ||
+            matched.email !== prev.email ||
+            isApprovedAdmin !== Boolean(prev.isAdmin) ||
+            nextApproval !== prev.approvalStatus ||
+            nextRole !== prev.role
+          ) {
+            return {
+              ...prev,
+              name: matched.name,
+              username: matched.badgeNumber,
+              email: matched.email,
+              role: nextRole,
+              assignedClassId: matched.assignedClassId,
+              isAdmin: isApprovedAdmin,
+              approvalStatus: nextApproval,
+            };
+          }
+          return prev;
+        });
+      }
+      if (Array.isArray(d.schoolClasses)) setSchoolClasses(d.schoolClasses);
+      if (Array.isArray(d.examSubjects)) setExamSubjects(d.examSubjects);
+      if (Array.isArray(d.examQuestions)) setExamQuestions(d.examQuestions);
+      if (Array.isArray(d.exams)) setExams(d.exams);
+      if (Array.isArray(d.examAttempts)) setExamAttempts(d.examAttempts);
+      if (Array.isArray(d.remedialRecords)) setRemedialRecords(d.remedialRecords);
+      if (d.remedialConfig) setRemedialConfig(d.remedialConfig);
+      if (Array.isArray(d.announcements)) setAnnouncements(d.announcements);
+      if (Array.isArray(d.organizations) && d.organizations.length > 0) setOrganizations(d.organizations);
+      if (d.letterhead && d.letterhead.schoolName) setLetterhead(d.letterhead);
+      if (Array.isArray(d.semesterRanks)) setSemesterRanks(d.semesterRanks);
+      if (d.studentAccounts) setStudentAccounts(d.studentAccounts);
+      if (d.teacherAccounts) setTeacherAccounts(d.teacherAccounts);
+      if (d.studentPortalConfig) setStudentPortalConfig(d.studentPortalConfig);
+      if (d.teacherPortalConfig) setTeacherPortalConfig(d.teacherPortalConfig);
+      if (Array.isArray(d.users) && d.users.length > 0) {
+        setUsers(d.users);
+        setCurrentUser((prev) => {
+          if (!prev || prev.role === 'siswa' || prev.teacherId) return prev;
+          const updated = d.users!.find((u) => u.id === prev.id);
+          if (!updated) return prev;
+          if (
+            updated.role !== 'super_admin' &&
+            (updated.isAdmin !== true ||
+              updated.approvalStatus === 'pending' ||
+              updated.approvalStatus === 'rejected')
+          ) {
+            return null;
+          }
+          return updated;
+        });
+      }
+      if (Array.isArray(d.uploads)) setUploads(d.uploads);
+      if (d.studentPersonalAnnouncements) setStudentPersonalAnnouncements(d.studentPersonalAnnouncements);
+      if (d.menuOrderConfig && Array.isArray(d.menuOrderConfig.menuOrder)) {
+        const mergedOrder = {
+          ...d.menuOrderConfig,
+          menuOrder: mergeWithDefaultMenuOrder(d.menuOrderConfig.menuOrder),
+        };
+        setMenuOrderConfig(mergedOrder);
+        try {
+          window.localStorage?.setItem('alittihad_menu_order_v1', JSON.stringify(mergedOrder));
+        } catch {
+          // ignore storage error
+        }
+      }
+    },
+    []
+  );
+
+  const applyDatabasePayload = useCallback(
+    (payload: DatabaseBackupPayload) => {
+      commitMergedDataToState(payload.data, { clearLocalDirty: true });
+    },
+    [commitMergedDataToState]
+  );
+
+  const applyRemoteDataMerge = useCallback(
+    (
+      remotePatch: Partial<DatabaseBackupPayload['data']>,
+      options: {
+        tabKeys: DbSheetTabKey[];
+        preserveLocalHeavyMedia?: boolean;
+      }
+    ): { merged: DatabaseBackupPayload['data']; changedTabKeys: DbSheetTabKey[] } => {
+      const currentLocal = backupDataRef.current;
+      const dirtyTabsSnapshot = new Set<DbSheetTabKey>(dirtySheetsTabsRef.current);
+      const merged = mergeBackupDataWithRemote({
+        local: currentLocal,
+        remote: remotePatch,
+        tabKeys: options.tabKeys,
+        dirtyTabKeys: dirtyTabsSnapshot,
+        delta: localDeltaRef.current,
+        preserveLocalHeavyMedia: options.preserveLocalHeavyMedia ?? true,
+      });
+
+      const prevSigs = computeSheetsTabSignatures(currentLocal);
+      const nextSigs = computeSheetsTabSignatures(merged);
+      const changedTabKeys = options.tabKeys.filter((k) => nextSigs[k] !== prevSigs[k]);
+
+      if (changedTabKeys.length > 0) {
+        commitMergedDataToState(merged, {
+          clearLocalDirty: false,
+          tabKeysToSuppressEcho: changedTabKeys,
+          dirtyTabKeysKept: dirtyTabsSnapshot,
+        });
+      }
+      return { merged, changedTabKeys };
+    },
+    [commitMergedDataToState]
+  );
 
   // Helper to persist auto-discovered or server-synced one-time Apps Script link locally
   const adoptBridgeConfigIfNew = useCallback(
@@ -961,7 +1043,7 @@ export default function App() {
     []
   );
 
-  // BroadcastChannel multi-tab sync + central server bootstrap + lightweight startup tabs load
+  // BroadcastChannel multi-tab sync + SSE real-time stream + central server bootstrap + lightweight startup tabs load
   useEffect(() => {
     let bc: BroadcastChannel | null = null;
     try {
@@ -972,41 +1054,122 @@ export default function App() {
           const msg = ev.data as {
             senderSessionId?: string;
             type?: string;
-            payload?: DatabaseBackupPayload['data'];
+            payload?: Partial<DatabaseBackupPayload['data']>;
+            tabKeys?: DbSheetTabKey[];
+            presenceAlerts?: AdminPresenceAlert[];
+            notifications?: NotificationLog[];
           } | null;
-          if (!msg || msg.senderSessionId === sessionIdRef.current || msg.type !== 'STATE_SYNC' || !msg.payload) {
+          if (!msg || msg.senderSessionId === sessionIdRef.current) return;
+
+          if (msg.type === 'ALERTS_SYNC') {
+            if (Array.isArray(msg.presenceAlerts)) {
+              setPresenceAlerts((prev) => {
+                const mergedAlerts = mergePresenceAlerts(prev, msg.presenceAlerts!);
+                suppressedRemoteAlertsSigRef.current = JSON.stringify(mergedAlerts);
+                return mergedAlerts;
+              });
+            }
+            if (Array.isArray(msg.notifications)) {
+              setNotifications((prev) => {
+                const mergedNotifs = mergeNotificationLogs(prev, msg.notifications!);
+                suppressedRemoteNotifsSigRef.current = JSON.stringify(mergedNotifs);
+                return mergedNotifs;
+              });
+            }
             return;
           }
+
+          if (msg.type !== 'STATE_SYNC' || !msg.payload) return;
+
           isApplyingBroadcastRef.current = true;
+          const patchKeys =
+            msg.tabKeys && msg.tabKeys.length > 0
+              ? msg.tabKeys
+              : getTabKeysFromDataPatch(msg.payload);
           const now = Date.now();
-          (Object.keys(computeSheetsTabSignatures(msg.payload)) as DbSheetTabKey[]).forEach((k) => {
+          patchKeys.forEach((k) => {
             loadedTabsAtRef.current[k] = now;
           });
-          applyDatabasePayload({
-            schemaVersion: '3.0-gsheets',
-            backupId: 'bc-sync',
-            schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
-            exportedAt: new Date().toISOString(),
-            exportedBy: 'Tab Lain',
-            mode: 'full',
-            counts: {
-              students: msg.payload.students?.length || 0,
-              attendanceRecords: msg.payload.attendanceRecords?.length || 0,
-              teachers: msg.payload.teachers?.length || 0,
-              examQuestions: msg.payload.examQuestions?.length || 0,
-              exams: msg.payload.exams?.length || 0,
-              examAttempts: msg.payload.examAttempts?.length || 0,
-              remedialRecords: msg.payload.remedialRecords?.length || 0,
-            },
-            data: msg.payload,
+          applyRemoteDataMerge(msg.payload, {
+            tabKeys: patchKeys,
+            preserveLocalHeavyMedia: false,
           });
           setTimeout(() => {
             isApplyingBroadcastRef.current = false;
-          }, 250);
+          }, 150);
         };
       }
     } catch {
       // BroadcastChannel unsupported
+    }
+
+    let sse: EventSource | null = null;
+    if (canUseServerSyncApi() && typeof EventSource !== 'undefined') {
+      try {
+        sse = new EventSource('/api/sync/stream');
+        sse.addEventListener('link_updated', (ev: MessageEvent) => {
+          try {
+            const parsed = JSON.parse(ev.data) as {
+              bridgeConfig?: { spreadsheetId?: string; appsScriptUrl?: string };
+            };
+            if (parsed?.bridgeConfig) {
+              adoptBridgeConfigIfNew(
+                parsed.bridgeConfig.spreadsheetId,
+                parsed.bridgeConfig.appsScriptUrl
+              );
+            }
+          } catch {
+            // ignore malformed SSE payload
+          }
+        });
+
+        sse.addEventListener('state_updated', (ev: MessageEvent) => {
+          try {
+            const parsed = JSON.parse(ev.data) as {
+              clientSessionId?: string;
+              changedKeys?: DbSheetTabKey[];
+              patch?: ServerSyncStatePatch;
+            };
+            if (!parsed || parsed.clientSessionId === sessionIdRef.current || !parsed.patch) {
+              return;
+            }
+            const patch = parsed.patch;
+            if (Array.isArray(patch.presenceAlerts)) {
+              setPresenceAlerts((prev) => {
+                const mergedAlerts = mergePresenceAlerts(prev, patch.presenceAlerts!);
+                suppressedRemoteAlertsSigRef.current = JSON.stringify(mergedAlerts);
+                return mergedAlerts;
+              });
+            }
+            if (Array.isArray(patch.notifications)) {
+              setNotifications((prev) => {
+                const mergedNotifs = mergeNotificationLogs(prev, patch.notifications!);
+                suppressedRemoteNotifsSigRef.current = JSON.stringify(mergedNotifs);
+                return mergedNotifs;
+              });
+            }
+
+            const tabKeys =
+              Array.isArray(parsed.changedKeys) && parsed.changedKeys.length > 0
+                ? parsed.changedKeys
+                : getTabKeysFromDataPatch(patch);
+            if (tabKeys.length > 0) {
+              const now = Date.now();
+              tabKeys.forEach((k) => {
+                loadedTabsAtRef.current[k] = now;
+              });
+              applyRemoteDataMerge(patch, {
+                tabKeys,
+                preserveLocalHeavyMedia: false,
+              });
+            }
+          } catch {
+            // ignore malformed SSE payload
+          }
+        });
+      } catch {
+        // EventSource unsupported
+      }
     }
 
     const bootstrapStartup = async () => {
@@ -1035,31 +1198,29 @@ export default function App() {
           }
 
           if (serverBoot.dbState && Object.keys(serverBoot.dbState).length > 0) {
-            const mergedData: DatabaseBackupPayload['data'] = {
-              ...backupDataRef.current,
-              ...(serverBoot.dbState as Partial<DatabaseBackupPayload['data']>),
-            };
-            applyDatabasePayload({
-              schemaVersion: '3.0-server-sync',
-              backupId: 'server-bootstrap',
-              schoolName:
-                (mergedData.letterhead?.schoolName as string) ||
-                schoolNameRef.current ||
-                'SMA IT AL ITTIHAD',
-              exportedAt: serverBoot.updatedAt || new Date().toISOString(),
-              exportedBy: 'Sinkron Server',
-              mode: 'full',
-              counts: {
-                students: mergedData.students?.length || 0,
-                attendanceRecords: mergedData.attendanceRecords?.length || 0,
-                teachers: mergedData.teachers?.length || 0,
-                examQuestions: mergedData.examQuestions?.length || 0,
-                exams: mergedData.exams?.length || 0,
-                examAttempts: mergedData.examAttempts?.length || 0,
-                remedialRecords: mergedData.remedialRecords?.length || 0,
-              },
-              data: mergedData,
-            });
+            const bootState = serverBoot.dbState;
+            if (Array.isArray(bootState.presenceAlerts)) {
+              setPresenceAlerts((prev) => {
+                const mergedAlerts = mergePresenceAlerts(prev, bootState.presenceAlerts!);
+                suppressedRemoteAlertsSigRef.current = JSON.stringify(mergedAlerts);
+                return mergedAlerts;
+              });
+            }
+            if (Array.isArray(bootState.notifications)) {
+              setNotifications((prev) => {
+                const mergedNotifs = mergeNotificationLogs(prev, bootState.notifications!);
+                suppressedRemoteNotifsSigRef.current = JSON.stringify(mergedNotifs);
+                return mergedNotifs;
+              });
+            }
+
+            const bootTabKeys = getTabKeysFromDataPatch(bootState);
+            if (bootTabKeys.length > 0) {
+              applyRemoteDataMerge(bootState, {
+                tabKeys: bootTabKeys,
+                preserveLocalHeavyMedia: false,
+              });
+            }
           }
         }
 
@@ -1097,7 +1258,18 @@ export default function App() {
               });
             }
 
-            applyDatabasePayload(pulled.payload);
+            const { merged, changedTabKeys } = applyRemoteDataMerge(pulled.payload.data, {
+              tabKeys: startupTabKeys,
+              preserveLocalHeavyMedia: true,
+            });
+            if (changedTabKeys.length > 0) {
+              void pushStatePatchToServer(buildPatchFromTabKeys(merged, changedTabKeys), {
+                clientSessionId: sessionIdRef.current,
+                changedKeys: changedTabKeys,
+                actorName: 'Sinkronisasi Sheets',
+              });
+            }
+
             const nextCfg: GoogleSheetsSyncConfig = {
               ...gsheetsConfigRef.current,
               lastSheetsDbPullAt: new Date().toISOString(),
@@ -1106,7 +1278,6 @@ export default function App() {
             setGsheetsConfig(nextCfg);
             setLastSheetsSyncError(null);
           } catch (err) {
-            // Only surface sync error if user explicitly linked an Apps Script Web App and it failed
             if (isValidAppsScriptUrl(activeBridgeUrl)) {
               setLastSheetsSyncError(err instanceof Error ? err.message : String(err));
             }
@@ -1120,12 +1291,15 @@ export default function App() {
     startupSyncPromiseRef.current = bootstrapStartup();
 
     return () => {
+      if (sse) {
+        sse.close();
+      }
       if (bc) {
         bc.close();
         broadcastChannelRef.current = null;
       }
     };
-  }, [applyDatabasePayload, adoptBridgeConfigIfNew]);
+  }, [applyRemoteDataMerge, adoptBridgeConfigIfNew]);
 
   // Save offline mirrors to localStorage for all 18 Google Sheets tables + alerts
   useEffect(() => {
@@ -1297,7 +1471,6 @@ export default function App() {
   const dirtySheetsTabsRef = useRef<Set<DbSheetTabKey>>(new Set());
   const isSheetsPushingRef = useRef<boolean>(false);
   const sheetsPushBackoffUntilRef = useRef<number>(0);
-  const suppressAutoSheetsPushUntilRef = useRef<number>(0);
   const realtimeSheetsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const pullFromGoogleSheets = useCallback(async (): Promise<void> => {
@@ -1314,8 +1487,11 @@ export default function App() {
           pulledBy: currentUserRef.current?.name || 'Sinkronisasi Sheets',
         }
       );
+      const allTabKeys = Object.keys(
+        computeSheetsTabSignatures(pulled.payload.data)
+      ) as DbSheetTabKey[];
       const now = Date.now();
-      (Object.keys(computeSheetsTabSignatures(pulled.payload.data)) as DbSheetTabKey[]).forEach((k) => {
+      allTabKeys.forEach((k) => {
         loadedTabsAtRef.current[k] = now;
       });
       if (
@@ -1330,8 +1506,17 @@ export default function App() {
           linkedBy: 'Auto-Discover Pull',
         });
       }
-      applyDatabasePayload(pulled.payload);
-      void pushStatePatchToServer(pulled.payload.data);
+      const { merged, changedTabKeys } = applyRemoteDataMerge(pulled.payload.data, {
+        tabKeys: allTabKeys,
+        preserveLocalHeavyMedia: true,
+      });
+      if (changedTabKeys.length > 0) {
+        void pushStatePatchToServer(buildPatchFromTabKeys(merged, changedTabKeys), {
+          clientSessionId: sessionIdRef.current,
+          changedKeys: changedTabKeys,
+          actorName: currentUserRef.current?.name || 'Sinkronisasi Sheets',
+        });
+      }
       const nextCfg: GoogleSheetsSyncConfig = {
         ...gsheetsConfigRef.current,
         lastSheetsDbPullAt: new Date().toISOString(),
@@ -1348,7 +1533,7 @@ export default function App() {
     } finally {
       setIsSheetsSyncing(false);
     }
-  }, [applyDatabasePayload, adoptBridgeConfigIfNew]);
+  }, [applyRemoteDataMerge, adoptBridgeConfigIfNew]);
 
   const flushDirtyServerPatch = useCallback(async (keepalive: boolean = false) => {
     if (serverSyncTimerRef.current) {
@@ -1359,87 +1544,155 @@ export default function App() {
     if (keys.length === 0) return;
     dirtyServerTabsRef.current.clear();
     const patch = buildPatchFromTabKeys(backupDataRef.current, keys);
-    await pushStatePatchToServer(patch, keepalive);
+    await pushStatePatchToServer(patch, {
+      keepalive,
+      clientSessionId: sessionIdRef.current,
+      changedKeys: keys,
+      actorName: currentUserRef.current?.name || 'Portal Registrasi',
+    });
   }, []);
 
-  const flushDirtySheetsTabs = useCallback(async () => {
-    if (realtimeSheetsTimerRef.current) {
-      clearTimeout(realtimeSheetsTimerRef.current);
-      realtimeSheetsTimerRef.current = null;
-    }
-    if (isSheetsPushingRef.current) return;
-    if (Date.now() < sheetsPushBackoffUntilRef.current) return;
-
-    const user = currentUserRef.current;
-    const cfg = gsheetsConfigRef.current;
-    const hasBridge = isValidAppsScriptUrl(cfg.appsScriptUrl);
-    if (
-      !user ||
-      cfg.autoSheetsDbSyncEnabled === false ||
-      cfg.autoSheetsDbRealtimeOnChange === false ||
-      !cfg.spreadsheetId ||
-      !hasBridge
-    ) {
-      dirtySheetsTabsRef.current.clear();
-      return;
-    }
-
-    const changedKeys = Array.from(dirtySheetsTabsRef.current);
-    if (changedKeys.length === 0) return;
-    dirtySheetsTabsRef.current.clear();
-
-    const needsFullInitialPush = !cfg.lastSheetsDbPushAt;
-
-    isSheetsPushingRef.current = true;
-    setIsSheetsSyncing(true);
-    try {
-      const res = await pushTablesViaAppsScript(
-        cfg.appsScriptUrl!,
-        cfg.spreadsheetId,
-        backupDataRef.current,
-        {
-          schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
-          syncedBy: `${user.name} (${needsFullInitialPush ? 'Init + Real-Time' : 'Otomatis'})`,
-          onlyTabKeys: needsFullInitialPush ? undefined : changedKeys,
-        }
-      );
-
-      const tabPreview = res.syncedTabNames.slice(0, 3).join(', ');
-      const extraTabs =
-        res.syncedTabNames.length > 3 ? ` +${res.syncedTabNames.length - 3} tab` : '';
-      const latestCfg: GoogleSheetsSyncConfig = {
-        ...gsheetsConfigRef.current,
-        lastSheetsDbPushAt: res.syncedAt,
-        lastSheetsDbPushSummary: `${tabPreview}${extraTabs} (${res.totalRows.toLocaleString('id-ID')} baris) • Otomatis`,
-      };
-      saveGoogleSheetsConfig(latestCfg);
-      setGsheetsConfig(latestCfg);
-      setLastSheetsSyncError(null);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      changedKeys.forEach((k) => dirtySheetsTabsRef.current.add(k));
-      sheetsPushBackoffUntilRef.current = Date.now() + 15_000;
-      setLastSheetsSyncError(msg);
-      console.warn('Auto-sync Apps Script gagal, akan mencoba ulang:', err);
-    } finally {
-      isSheetsPushingRef.current = false;
-      setIsSheetsSyncing(false);
-      if (
-        dirtySheetsTabsRef.current.size > 0 &&
-        Date.now() >= sheetsPushBackoffUntilRef.current
-      ) {
-        realtimeSheetsTimerRef.current = setTimeout(() => {
-          void flushDirtySheetsTabs();
-        }, 900);
+  const flushDirtySheetsTabs = useCallback(
+    async (options?: { keepalive?: boolean }) => {
+      if (realtimeSheetsTimerRef.current) {
+        clearTimeout(realtimeSheetsTimerRef.current);
+        realtimeSheetsTimerRef.current = null;
       }
-    }
-  }, []);
+      if (isSheetsPushingRef.current) return;
+      if (!options?.keepalive && Date.now() < sheetsPushBackoffUntilRef.current) return;
+
+      const user = currentUserRef.current;
+      const cfg = gsheetsConfigRef.current;
+      const hasBridge = isValidAppsScriptUrl(cfg.appsScriptUrl);
+      if (
+        cfg.autoSheetsDbSyncEnabled === false ||
+        cfg.autoSheetsDbRealtimeOnChange === false ||
+        !cfg.spreadsheetId ||
+        !hasBridge
+      ) {
+        dirtySheetsTabsRef.current.clear();
+        return;
+      }
+
+      const changedKeys = Array.from(dirtySheetsTabsRef.current);
+      if (changedKeys.length === 0) return;
+      dirtySheetsTabsRef.current.clear();
+
+      const actorLabel = user?.name || 'Portal Registrasi';
+      const needsFullInitialPush = !cfg.lastSheetsDbPushAt && !cfg.lastSheetsDbPullAt;
+
+      isSheetsPushingRef.current = true;
+      setIsSheetsSyncing(true);
+      try {
+        let dataToPush = backupDataRef.current;
+
+        // Pull-before-push non-destructive merge so concurrent edits from other accounts/devices
+        // are preserved instead of overwritten.
+        if (!options?.keepalive && !needsFullInitialPush) {
+          try {
+            const remoteLatest = await pullTabsUnified(
+              cfg.spreadsheetId,
+              cfg.appsScriptUrl,
+              backupDataRef.current,
+              {
+                schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+                pulledBy: `${actorLabel} (Gabung Sebelum Simpan)`,
+                onlyTabKeys: changedKeys,
+              }
+            );
+            const preMergeSigs = computeSheetsTabSignatures(backupDataRef.current);
+            const mergedPayloadData = mergeBackupDataWithRemote({
+              local: backupDataRef.current,
+              remote: remoteLatest.payload.data,
+              tabKeys: changedKeys,
+              dirtyTabKeys: new Set<DbSheetTabKey>(changedKeys),
+              delta: localDeltaRef.current,
+              preserveLocalHeavyMedia: true,
+            });
+            dataToPush = mergedPayloadData;
+            const postMergeSigs = computeSheetsTabSignatures(mergedPayloadData);
+            const updatedFromRemoteKeys = changedKeys.filter(
+              (k) => postMergeSigs[k] !== preMergeSigs[k]
+            );
+            if (updatedFromRemoteKeys.length > 0) {
+              commitMergedDataToState(mergedPayloadData, {
+                clearLocalDirty: false,
+                tabKeysToSuppressEcho: updatedFromRemoteKeys,
+              });
+              void pushStatePatchToServer(
+                buildPatchFromTabKeys(mergedPayloadData, updatedFromRemoteKeys),
+                {
+                  clientSessionId: sessionIdRef.current,
+                  changedKeys: updatedFromRemoteKeys,
+                  actorName: actorLabel,
+                }
+              );
+            }
+          } catch {
+            // If target tab does not exist yet on first write, proceed with local snapshot
+          }
+        }
+
+        const res = await pushTablesViaAppsScript(
+          cfg.appsScriptUrl!,
+          cfg.spreadsheetId,
+          dataToPush,
+          {
+            schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
+            syncedBy: `${actorLabel} (${needsFullInitialPush ? 'Init + Real-Time' : 'Otomatis'})`,
+            onlyTabKeys: needsFullInitialPush ? undefined : changedKeys,
+            keepalive: options?.keepalive,
+          }
+        );
+
+        clearDeltaForTabKeys(localDeltaRef.current, res.syncedTabKeys);
+        const now = Date.now();
+        res.syncedTabKeys.forEach((k) => {
+          loadedTabsAtRef.current[k] = now;
+        });
+
+        const tabPreview = res.syncedTabNames.slice(0, 3).join(', ');
+        const extraTabs =
+          res.syncedTabNames.length > 3 ? ` +${res.syncedTabNames.length - 3} tab` : '';
+        const latestCfg: GoogleSheetsSyncConfig = {
+          ...gsheetsConfigRef.current,
+          lastSheetsDbPushAt: res.syncedAt,
+          lastSheetsDbPushSummary: `${tabPreview}${extraTabs} (${res.totalRows.toLocaleString('id-ID')} baris) • Otomatis`,
+        };
+        saveGoogleSheetsConfig(latestCfg);
+        setGsheetsConfig(latestCfg);
+        setLastSheetsSyncError(null);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        changedKeys.forEach((k) => dirtySheetsTabsRef.current.add(k));
+        sheetsPushBackoffUntilRef.current = Date.now() + 15_000;
+        setLastSheetsSyncError(msg);
+        console.warn('Auto-sync Apps Script gagal, akan mencoba ulang:', err);
+      } finally {
+        isSheetsPushingRef.current = false;
+        setIsSheetsSyncing(false);
+        if (
+          dirtySheetsTabsRef.current.size > 0 &&
+          !options?.keepalive &&
+          Date.now() >= sheetsPushBackoffUntilRef.current
+        ) {
+          realtimeSheetsTimerRef.current = setTimeout(() => {
+            void flushDirtySheetsTabs();
+          }, 900);
+        }
+      }
+    },
+    [commitMergedDataToState]
+  );
 
   // Immediate change-triggered sync to central server, BroadcastChannel, and (if linked once) Apps Script
+  // Works for ALL roles (super_admin, admin, walas, guru, siswa) AND pre-login self-registrations.
   useEffect(() => {
     const nextSigs = computeSheetsTabSignatures(backupDataBundle);
     const prevSigs = prevSheetsSignaturesRef.current;
+    const prevBundle = prevBundleForDeltaRef.current;
     prevSheetsSignaturesRef.current = nextSigs;
+    prevBundleForDeltaRef.current = backupDataBundle;
 
     if (!prevSigs) return;
 
@@ -1453,6 +1706,39 @@ export default function App() {
       loadedTabsAtRef.current[k] = now;
     });
 
+    // Identify tabs whose exact signature matches a just-committed remote merge (anti-echo)
+    const keysToRecordDelta = new Set<DbSheetTabKey>();
+    const localMutatedKeys: DbSheetTabKey[] = [];
+
+    for (const k of changedKeys) {
+      const skippedDeltaSig = skippedDeltaRemoteTabSigsRef.current[k];
+      if (skippedDeltaSig === nextSigs[k]) {
+        delete skippedDeltaRemoteTabSigsRef.current[k];
+      } else {
+        delete skippedDeltaRemoteTabSigsRef.current[k];
+        keysToRecordDelta.add(k);
+      }
+
+      const suppressedEchoSig = suppressedRemoteTabSigsRef.current[k];
+      if (suppressedEchoSig === nextSigs[k]) {
+        delete suppressedRemoteTabSigsRef.current[k];
+      } else {
+        delete suppressedRemoteTabSigsRef.current[k];
+        localMutatedKeys.push(k);
+      }
+    }
+
+    if (prevBundle && keysToRecordDelta.size > 0) {
+      const skipForDelta = new Set<DbSheetTabKey>(
+        changedKeys.filter((k) => !keysToRecordDelta.has(k))
+      );
+      recordDeltaBetweenBundles(localDeltaRef.current, prevBundle, backupDataBundle, skipForDelta);
+    }
+
+    if (localMutatedKeys.length === 0) {
+      return;
+    }
+
     if (!isApplyingBroadcastRef.current && broadcastChannelRef.current) {
       const sigStr = Object.values(nextSigs).join('|');
       if (sigStr !== lastRemotePulledSigRef.current) {
@@ -1461,7 +1747,8 @@ export default function App() {
           broadcastChannelRef.current.postMessage({
             senderSessionId: sessionIdRef.current,
             type: 'STATE_SYNC',
-            payload: backupDataBundle,
+            tabKeys: localMutatedKeys,
+            payload: buildPatchFromTabKeys(backupDataBundle, localMutatedKeys),
           });
         } catch {
           // ignore serialization errors if any
@@ -1469,26 +1756,19 @@ export default function App() {
       }
     }
 
-    if (Date.now() < suppressAutoSheetsPushUntilRef.current) {
-      suppressAutoSheetsPushUntilRef.current = 0;
-      return;
-    }
-
-    // Always synchronize mutations cleanly to central server store (works without Apps Script linked!)
-    changedKeys.forEach((k) => dirtyServerTabsRef.current.add(k));
+    // Always synchronize mutations cleanly to central server store + live SSE stream
+    localMutatedKeys.forEach((k) => dirtyServerTabsRef.current.add(k));
     if (serverSyncTimerRef.current) {
       clearTimeout(serverSyncTimerRef.current);
     }
     serverSyncTimerRef.current = setTimeout(() => {
       void flushDirtyServerPatch(false);
-    }, 350);
+    }, 300);
 
-    // Additionally push changed tabs to Google Sheets if Apps Script was linked once
+    // Additionally push changed tabs to Google Sheets whenever the 1-time Apps Script link exists
     const cfg = gsheetsConfigRef.current;
-    const user = currentUserRef.current;
     const hasBridge = isValidAppsScriptUrl(cfg.appsScriptUrl);
     if (
-      !user ||
       cfg.autoSheetsDbSyncEnabled === false ||
       cfg.autoSheetsDbRealtimeOnChange === false ||
       !cfg.spreadsheetId ||
@@ -1497,19 +1777,71 @@ export default function App() {
       return;
     }
 
-    changedKeys.forEach((k) => dirtySheetsTabsRef.current.add(k));
+    localMutatedKeys.forEach((k) => dirtySheetsTabsRef.current.add(k));
     if (realtimeSheetsTimerRef.current) {
       clearTimeout(realtimeSheetsTimerRef.current);
     }
-    const waitMs = Math.max(1500, sheetsPushBackoffUntilRef.current - Date.now());
+    const waitMs = Math.max(900, sheetsPushBackoffUntilRef.current - Date.now());
     realtimeSheetsTimerRef.current = setTimeout(() => {
       void flushDirtySheetsTabs();
     }, waitMs);
   }, [backupDataBundle, flushDirtyServerPatch, flushDirtySheetsTabs]);
 
+  // Real-time sync for presenceAlerts & notifications via central server SSE + BroadcastChannel
+  const alertsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alertsInitialMountRef = useRef<boolean>(true);
+  useEffect(() => {
+    const alertsSig = JSON.stringify(presenceAlerts);
+    const notifsSig = JSON.stringify(notifications);
+    if (alertsInitialMountRef.current) {
+      alertsInitialMountRef.current = false;
+      suppressedRemoteAlertsSigRef.current = alertsSig;
+      suppressedRemoteNotifsSigRef.current = notifsSig;
+      return;
+    }
+
+    const alertsFromRemote = alertsSig === suppressedRemoteAlertsSigRef.current;
+    const notifsFromRemote = notifsSig === suppressedRemoteNotifsSigRef.current;
+    if (alertsFromRemote) suppressedRemoteAlertsSigRef.current = '';
+    if (notifsFromRemote) suppressedRemoteNotifsSigRef.current = '';
+
+    if (alertsFromRemote && notifsFromRemote) return;
+
+    if (broadcastChannelRef.current) {
+      try {
+        broadcastChannelRef.current.postMessage({
+          senderSessionId: sessionIdRef.current,
+          type: 'ALERTS_SYNC',
+          ...(alertsFromRemote ? {} : { presenceAlerts }),
+          ...(notifsFromRemote ? {} : { notifications }),
+        });
+      } catch {
+        // ignore serialization error
+      }
+    }
+
+    if (!canUseServerSyncApi()) return;
+    if (alertsSyncTimerRef.current) clearTimeout(alertsSyncTimerRef.current);
+    alertsSyncTimerRef.current = setTimeout(() => {
+      void pushStatePatchToServer(
+        {
+          ...(alertsFromRemote ? {} : { presenceAlerts }),
+          ...(notifsFromRemote ? {} : { notifications }),
+        },
+        {
+          clientSessionId: sessionIdRef.current,
+          actorName: currentUserRef.current?.name || 'Portal',
+        }
+      );
+    }, 350);
+  }, [presenceAlerts, notifications]);
+
   useEffect(() => {
     const handlePageHide = () => {
       void flushDirtyServerPatch(true);
+      if (dirtySheetsTabsRef.current.size > 0) {
+        void flushDirtySheetsTabs({ keepalive: true });
+      }
     };
     window.addEventListener('pagehide', handlePageHide);
     return () => {
@@ -1520,86 +1852,121 @@ export default function App() {
       if (serverSyncTimerRef.current) {
         clearTimeout(serverSyncTimerRef.current);
       }
+      if (alertsSyncTimerRef.current) {
+        clearTimeout(alertsSyncTimerRef.current);
+      }
     };
-  }, [flushDirtyServerPatch]);
+  }, [flushDirtyServerPatch, flushDirtySheetsTabs]);
 
-  // Periodic + initial full sync when Apps Script URL is active
-  useEffect(() => {
-    if (
-      !currentUser ||
-      gsheetsConfig.autoSheetsDbSyncEnabled === false ||
-      !gsheetsConfig.spreadsheetId ||
-      !isValidAppsScriptUrl(gsheetsConfig.appsScriptUrl)
-    ) {
-      return;
-    }
+  // Background + focus/visibility Google Sheets pull so changes made by ANY account/device
+  // propagate automatically to all other devices & accounts (works with or without login).
+  const pullActiveContextFromSheets = useCallback(
+    async (forcePull: boolean = false) => {
+      if (isBackgroundPullingRef.current || isSheetsPushingRef.current) return;
+      const cfg = gsheetsConfigRef.current;
+      const targetId = cfg.spreadsheetId || PRIMARY_GOOGLE_SHEET_ID;
+      if (!targetId) return;
 
-    const checkAndSync = async () => {
-      if (startupSyncPromiseRef.current) {
-        try {
-          await startupSyncPromiseRef.current;
-        } catch {
-          // ignore startup errors here
-        }
-      }
-      const latestCfg = gsheetsConfigRef.current;
-      if (!isValidAppsScriptUrl(latestCfg.appsScriptUrl) || isSheetsPushingRef.current) {
-        return;
-      }
-      const periodicMinutes = latestCfg.autoSheetsDbSyncIntervalMinutes ?? 30;
-      const lastPushMs = latestCfg.lastSheetsDbPushAt
-        ? new Date(latestCfg.lastSheetsDbPushAt).getTime()
-        : 0;
-      const lastPullMs = latestCfg.lastSheetsDbPullAt
-        ? new Date(latestCfg.lastSheetsDbPullAt).getTime()
-        : 0;
-      const neverPushed = !lastPushMs && !lastPullMs;
-      const intervalElapsed =
-        periodicMinutes > 0 &&
-        lastPushMs > 0 &&
-        Date.now() - lastPushMs >= Math.max(15, periodicMinutes) * 60 * 1000;
-
-      if (!neverPushed && !intervalElapsed) return;
-
-      isSheetsPushingRef.current = true;
-      setIsSheetsSyncing(true);
+      isBackgroundPullingRef.current = true;
       try {
-        const res = await pushTablesViaAppsScript(
-          latestCfg.appsScriptUrl!,
-          latestCfg.spreadsheetId,
+        if (startupSyncPromiseRef.current) {
+          try {
+            await startupSyncPromiseRef.current;
+          } catch {
+            // ignore startup error
+          }
+        }
+
+        const contextKeys = currentUserRef.current
+          ? getRequiredTabsForContext(effectiveTabRef.current)
+          : getRequiredTabsForContext('startup');
+        const keysWithCore = Array.from(
+          new Set<DbSheetTabKey>([...contextKeys, 'CONFIG', 'ADMIN_USERS', 'PORTAL_ACCOUNTS'])
+        );
+        const ttl = forcePull ? 5_000 : 20_000;
+        const staleKeys = filterStaleTabKeys(keysWithCore, loadedTabsAtRef.current, Date.now(), ttl);
+        if (staleKeys.length === 0) return;
+
+        const pulled = await pullTabsUnified(
+          targetId,
+          gsheetsConfigRef.current.appsScriptUrl,
           backupDataRef.current,
           {
             schoolName: schoolNameRef.current || 'SMA IT AL ITTIHAD',
-            syncedBy: `${currentUser.name} (${neverPushed ? 'Init Apps Script' : 'Berkala'})`,
+            pulledBy: currentUserRef.current?.name || 'Sinkronisasi Latar',
+            onlyTabKeys: staleKeys,
           }
         );
-        const updatedCfg: GoogleSheetsSyncConfig = {
+
+        const now = Date.now();
+        staleKeys.forEach((k) => {
+          loadedTabsAtRef.current[k] = now;
+        });
+
+        if (
+          pulled.discoveredAppsScriptUrl &&
+          isValidAppsScriptUrl(pulled.discoveredAppsScriptUrl) &&
+          !isValidAppsScriptUrl(gsheetsConfigRef.current.appsScriptUrl)
+        ) {
+          adoptBridgeConfigIfNew(targetId, pulled.discoveredAppsScriptUrl);
+          void saveOneTimeBridgeLinkOnServer({
+            spreadsheetId: targetId,
+            appsScriptUrl: pulled.discoveredAppsScriptUrl,
+            linkedBy: 'Auto-Discover Latar',
+          });
+        }
+
+        const { merged, changedTabKeys } = applyRemoteDataMerge(pulled.payload.data, {
+          tabKeys: staleKeys,
+          preserveLocalHeavyMedia: true,
+        });
+        if (changedTabKeys.length > 0) {
+          void pushStatePatchToServer(buildPatchFromTabKeys(merged, changedTabKeys), {
+            clientSessionId: sessionIdRef.current,
+            changedKeys: changedTabKeys,
+            actorName: 'Sinkronisasi Sheets',
+          });
+        }
+
+        const nextCfg: GoogleSheetsSyncConfig = {
           ...gsheetsConfigRef.current,
-          lastSheetsDbPushAt: res.syncedAt,
-          lastSheetsDbPushSummary: `${res.totalRows.toLocaleString('id-ID')} baris di ${res.syncedTabs} tab • Otomatis`,
+          lastSheetsDbPullAt: new Date().toISOString(),
         };
-        saveGoogleSheetsConfig(updatedCfg);
-        setGsheetsConfig(updatedCfg);
+        saveGoogleSheetsConfig(nextCfg);
+        setGsheetsConfig(nextCfg);
         setLastSheetsSyncError(null);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setLastSheetsSyncError(msg);
+      } catch {
+        // Silent fallback on background polling; manual/push errors are still surfaced explicitly
       } finally {
-        isSheetsPushingRef.current = false;
-        setIsSheetsSyncing(false);
+        isBackgroundPullingRef.current = false;
       }
+    },
+    [applyRemoteDataMerge, adoptBridgeConfigIfNew]
+  );
+
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusPullAtRef.current < 4_500) return;
+      lastFocusPullAtRef.current = now;
+      void pullActiveContextFromSheets(true);
     };
 
-    void checkAndSync();
-    const timer = setInterval(checkAndSync, 60_000);
-    return () => clearInterval(timer);
-  }, [
-    currentUser,
-    gsheetsConfig.autoSheetsDbSyncEnabled,
-    gsheetsConfig.autoSheetsDbSyncIntervalMinutes,
-    gsheetsConfig.spreadsheetId,
-    gsheetsConfig.appsScriptUrl,
-  ]);
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void pullActiveContextFromSheets(false);
+      }
+    }, 20_000);
+
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [pullActiveContextFromSheets]);
 
   // Keep organization/OSIS & subject attendance strictly isolated from daily school attendance
   const academicRecords = useMemo(
@@ -3003,10 +3370,15 @@ export default function App() {
     async (payload: DatabaseBackupPayload, options?: { skipRemotePush?: boolean }) => {
       applyDatabasePayload(payload);
       const now = Date.now();
-      (Object.keys(computeSheetsTabSignatures(payload.data)) as DbSheetTabKey[]).forEach((k) => {
+      const allTabKeys = Object.keys(computeSheetsTabSignatures(payload.data)) as DbSheetTabKey[];
+      allTabKeys.forEach((k) => {
         loadedTabsAtRef.current[k] = now;
       });
-      void pushStatePatchToServer(payload.data);
+      void pushStatePatchToServer(payload.data, {
+        clientSessionId: sessionIdRef.current,
+        changedKeys: allTabKeys,
+        actorName: currentUserRef.current?.name || 'Admin',
+      });
       if (options?.skipRemotePush) return;
       const cfg = gsheetsConfigRef.current;
       if (!cfg.spreadsheetId || !isValidAppsScriptUrl(cfg.appsScriptUrl)) return;
@@ -3161,9 +3533,13 @@ export default function App() {
         );
       }
     }
+    void flushDirtyServerPatch(false);
+    if (dirtySheetsTabsRef.current.size > 0) {
+      void flushDirtySheetsTabs();
+    }
     setCurrentUser(null);
     setCurrentTab('dashboard');
-  }, [currentUser, emitPresenceAlert]);
+  }, [currentUser, emitPresenceAlert, flushDirtyServerPatch, flushDirtySheetsTabs]);
 
   const handleMarkAlertsRead = useCallback(() => {
     setPresenceAlerts((prev) => prev.map((a) => ({ ...a, isRead: true })));
@@ -3282,7 +3658,17 @@ export default function App() {
           });
         }
 
-        applyDatabasePayload(pulled.payload);
+        const { merged, changedTabKeys } = applyRemoteDataMerge(pulled.payload.data, {
+          tabKeys: freshStaleKeys,
+          preserveLocalHeavyMedia: true,
+        });
+        if (changedTabKeys.length > 0) {
+          void pushStatePatchToServer(buildPatchFromTabKeys(merged, changedTabKeys), {
+            clientSessionId: sessionIdRef.current,
+            changedKeys: changedTabKeys,
+            actorName: 'Sinkronisasi Sheets',
+          });
+        }
         setLastSheetsSyncError(null);
       } catch {
         // Silent graceful fallback: local state & central server store continue serving without blocking UI
@@ -3307,7 +3693,7 @@ export default function App() {
     effectiveTab,
     gsheetsConfig.spreadsheetId,
     gsheetsConfig.appsScriptUrl,
-    applyDatabasePayload,
+    applyRemoteDataMerge,
     adoptBridgeConfigIfNew,
   ]);
 

@@ -198,8 +198,55 @@ async function startServer() {
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '16mb' }));
 
+  const sseClients = new Set<express.Response>();
+
+  const broadcastSseEvent = (eventName: string, payload: unknown) => {
+    const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(serialized);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, port: PORT });
+  });
+
+  app.get('/api/sync/stream', async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const store = await readSyncStore();
+    sseClients.add(res);
+
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({
+        ok: true,
+        revision: store.revision,
+        updatedAt: store.updatedAt,
+        bridgeConfig: store.bridgeConfig,
+      })}\n\n`
+    );
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
   });
 
   app.get('/api/sync/bootstrap', async (req, res) => {
@@ -242,6 +289,7 @@ async function startServer() {
         },
       };
       await writeSyncStore(nextStore);
+      broadcastSseEvent('link_updated', { bridgeConfig: nextStore.bridgeConfig });
       res.json({ ok: true, bridgeConfig: nextStore.bridgeConfig });
     } catch (err) {
       res.status(500).json({
@@ -259,6 +307,14 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'Payload state tidak valid.' });
         return;
       }
+      const clientSessionId =
+        typeof req.body?.clientSessionId === 'string' ? req.body.clientSessionId : undefined;
+      const actorName =
+        typeof req.body?.actorName === 'string' ? req.body.actorName : undefined;
+      const changedKeys = Array.isArray(req.body?.changedKeys)
+        ? req.body.changedKeys.filter((k: unknown): k is string => typeof k === 'string')
+        : undefined;
+
       const nextDbState: Record<string, unknown> = {
         ...(store.dbState || {}),
         ...(patch as Record<string, unknown>),
@@ -270,6 +326,14 @@ async function startServer() {
         revision: store.revision + 1,
       };
       await writeSyncStore(nextStore);
+      broadcastSseEvent('state_updated', {
+        revision: nextStore.revision,
+        updatedAt: nextStore.updatedAt,
+        patch,
+        changedKeys,
+        clientSessionId,
+        actorName,
+      });
       res.json({ ok: true, updatedAt: nextStore.updatedAt, revision: nextStore.revision });
     } catch (err) {
       res.status(500).json({

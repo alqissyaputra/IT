@@ -220,8 +220,8 @@ export function Navbar({
                 sheetsSyncError
                   ? `Sinkronisasi gagal: ${sheetsSyncError}`
                   : appsScriptConfigured
-                  ? 'Sinkronisasi otomatis Google Sheets (tautan 1x) aktif — klik untuk kelola Database & Download Semua Data'
-                  : 'Sinkronisasi otomatis & muat data sesuai kebutuhan aktif — klik untuk kelola Database'
+                  ? 'Sinkronisasi real-time semua akun & perangkat melalui Google Sheets (tautan 1x) aktif — klik untuk kelola Database & Download Semua Data'
+                  : 'Sinkronisasi otomatis semua akun & perangkat aktif — klik untuk kelola Database'
               }
               className={`hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
                 sheetsSyncError
@@ -245,7 +245,7 @@ export function Navbar({
                   : isSheetsSyncing
                   ? 'Sync Data...'
                   : appsScriptConfigured
-                  ? 'Sheets Sinkron (1x)'
+                  ? 'Sheets Sinkron Aktif'
                   : 'Sinkron Aktif'}
               </span>
             </button>

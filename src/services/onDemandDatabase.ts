@@ -15,10 +15,15 @@ export interface ServerBridgeConfig {
   linkedBy?: string;
 }
 
+export interface ServerSyncStatePatch extends Partial<DatabaseBackupPayload['data']> {
+  presenceAlerts?: import('../types').AdminPresenceAlert[];
+  notifications?: import('../types').NotificationLog[];
+}
+
 export interface ServerSyncBootstrapResponse {
   ok: boolean;
   bridgeConfig: ServerBridgeConfig;
-  dbState: Partial<DatabaseBackupPayload['data']> | null;
+  dbState: ServerSyncStatePatch | null;
   updatedAt: string | null;
   revision: number;
 }
@@ -212,17 +217,33 @@ export async function saveOneTimeBridgeLinkOnServer(payload: {
 }
 
 export async function pushStatePatchToServer(
-  patch: Partial<DatabaseBackupPayload['data']>,
-  keepalive: boolean = false
+  patch: ServerSyncStatePatch,
+  options?:
+    | boolean
+    | {
+        keepalive?: boolean;
+        clientSessionId?: string;
+        changedKeys?: DbSheetTabKey[];
+        actorName?: string;
+      }
 ): Promise<boolean> {
   if (!canUseServerSyncApi()) return false;
   if (!patch || Object.keys(patch).length === 0) return true;
+  const normalizedOpts =
+    typeof options === 'boolean' ? { keepalive: options } : options || {};
+  const payloadBody = JSON.stringify({
+    patch,
+    clientSessionId: normalizedOpts.clientSessionId,
+    changedKeys: normalizedOpts.changedKeys,
+    actorName: normalizedOpts.actorName,
+  });
+  const useKeepalive = Boolean(normalizedOpts.keepalive) && payloadBody.length <= 60_000;
   try {
     const res = await fetch('/api/sync/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patch }),
-      keepalive,
+      body: payloadBody,
+      ...(useKeepalive ? { keepalive: true } : {}),
     });
     return res.ok;
   } catch {

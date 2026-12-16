@@ -547,10 +547,10 @@ export function GoogleSheetsBackupPanel({
             </div>
             <h3 className="text-lg font-bold text-slate-900 mt-1.5 flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
-              <span>Database Sesuai Kebutuhan &amp; Sinkronisasi Google Sheets</span>
+              <span>Database Google Sheets &amp; Sinkronisasi Semua Akun/Perangkat</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Tabel dimuat otomatis saat menu dibuka dan setiap perubahan langsung tersinkron. Membaca maupun mengubah data tidak perlu menautkan ulang Apps Script — penautan Apps Script cukup dilakukan 1x bila ingin menulis balik otomatis ke Google Sheets.
+              Setiap perubahan dari akun mana pun (Super Admin, Admin, Wali Kelas, Guru, maupun Siswa) dan perangkat mana pun langsung digabung &amp; disinkronkan secara otomatis melalui database Google Sheets. Tautan Apps Script cukup dilakukan 1x dan otomatis diwariskan ke semua akun &amp; perangkat.
             </p>
           </div>
 
